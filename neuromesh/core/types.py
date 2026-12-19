@@ -1,184 +1,76 @@
-"""Core dataclasses and enums shared across simulation, SNN policy, UI, and ROS 2 adapter."""
+"""Core dataclasses and enums for decentralized cooperative exploration."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
 
 import numpy as np
 
 
-class RobotHealthState(str, Enum):
-    """Operational health state of a swarm node."""
+class RobotMode(str, Enum):
+    """High-level decentralized exploration lifecycle state."""
 
-    ALIVE = "ALIVE"
-    IMMOBILIZED_RELAY = "IMMOBILIZED_RELAY"
-    DEAD = "DEAD"
-
-
-class RobotRole(str, Enum):
-    """High-level role intent selected by the collective SNN or operator."""
-
-    PORTAL = "PORTAL"
-    SCOUT = "SCOUT"
-    RELAY = "RELAY"
-    MULE = "MULE"
-    RETREAT = "RETREAT"
-    IMMOBILIZED_RELAY = "IMMOBILIZED_RELAY"
-
-
-class TaskType(str, Enum):
-    """Types of swarm mission tasks."""
-
-    EXPLORE_ZONE = "EXPLORE_ZONE"
-    VERIFY_CASUALTY = "VERIFY_CASUALTY"
-    RELAY_BRIDGE = "RELAY_BRIDGE"
-    OPERATOR_HOTSPOT = "OPERATOR_HOTSPOT"
-
-
-class FaultType(str, Enum):
-    """Three-mode confined-space fault taxonomy."""
-
-    THERMAL_BURNOUT = "THERMAL_BURNOUT"
-    DEBRIS_IMPACT = "DEBRIS_IMPACT"
-    RUBBLE_ROLLOVER = "RUBBLE_ROLLOVER"
-
-
-class PacketType(str, Enum):
-    """Sparse spike/packet types exchanged over active RF edges."""
-
-    HEARTBEAT = "HEARTBEAT"
-    MAP_PATCH = "MAP_PATCH"
-    CASUALTY_REPORT = "CASUALTY_REPORT"
-    THERMAL_DISTRESS = "THERMAL_DISTRESS"
-    PEER_LOST = "PEER_LOST"
-    SOS_STATIC_RELAY = "SOS_STATIC_RELAY"
-    CLAIM = "CLAIM"
-    OPERATOR_HOTSPOT = "OPERATOR_HOTSPOT"
-    TASK_PRIORITY = "TASK_PRIORITY"
+    EXPLORING = "EXPLORING"
+    REPORTING = "REPORTING"
+    RETURNED = "RETURNED"
 
 
 @dataclass(slots=True)
-class Pose2D:
-    """Planar robot pose in world coordinates (meters, radians)."""
+class FrontierCandidate:
+    """A candidate frontier cluster extracted strictly from a robot's local belief map."""
 
     x: float
     y: float
-    theta: float = 0.0
+    size: int
+    dist_m: float
+    min_peer_goal_dist_m: float = 1e6
+    min_peer_pos_dist_m: float = 1e6
 
 
 @dataclass
 class RobotState:
-    """Full per-robot runtime state used internally by the simulator backend."""
+    """Runtime state for a single autonomous robot in the exploration simulator."""
 
     robot_id: str
     node_idx: int
     x: float
     y: float
+    start_x: float
+    start_y: float
     theta: float = 0.0
     vx: float = 0.0
     vy: float = 0.0
-    temp_c: float = 25.0
-    dT_dt: float = 0.0
-    soc: float = 1.0
-    health: RobotHealthState = RobotHealthState.ALIVE
-    role: RobotRole = RobotRole.SCOUT
-    assigned_task_id: str | None = None
+    mode: RobotMode = RobotMode.EXPLORING
     goal_xy: tuple[float, float] | None = None
-    hop_dist_to_portal: int = 0
-    is_portal: bool = False
-    fault_type: FaultType | None = None
-    fault_time_s: float | None = None
-    distress_rate: float = 0.0
-    unexfil_casualties: int = 0
-    local_frontier_count: int = 0
-    operator_bias: float = 0.0
-    last_heartbeat_t: float = 0.0
     distance_traveled_m: float = 0.0
-    packets_forwarded: int = 0
-
-    @property
-    def is_mobile(self) -> bool:
-        return not self.is_portal and self.health == RobotHealthState.ALIVE
-
-    @property
-    def is_radio_active(self) -> bool:
-        return self.is_portal or self.health in (
-            RobotHealthState.ALIVE,
-            RobotHealthState.IMMOBILIZED_RELAY,
-        )
+    reported: bool = False
+    rejoin_count: int = 0
+    local_frontier_count: int = 0
+    local_coverage: float = 0.0
+    cells_scanned_total: int = 0
+    trail: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def speed(self) -> float:
         return float(np.hypot(self.vx, self.vy))
 
-    def to_telemetry(self, timestamp_s: float) -> RobotTelemetry:
-        """Project internal state onto the strict local telemetry contract."""
-        return RobotTelemetry(
-            robot_id=self.robot_id,
-            node_idx=self.node_idx,
-            x=self.x,
-            y=self.y,
-            theta=self.theta,
-            vx=self.vx,
-            vy=self.vy,
-            temp_c=self.temp_c,
-            dT_dt=self.dT_dt,
-            soc=self.soc,
-            health=self.health,
-            role=self.role,
-            assigned_task_id=self.assigned_task_id,
-            hop_dist_to_portal=self.hop_dist_to_portal,
-            is_portal=self.is_portal,
-            is_mobile=self.is_mobile,
-            distress_rate=self.distress_rate,
-            unexfil_casualties=self.unexfil_casualties,
-            timestamp_s=timestamp_s,
-        )
+    @property
+    def is_exploring(self) -> bool:
+        return self.mode == RobotMode.EXPLORING
 
+    @property
+    def is_reporting(self) -> bool:
+        return self.mode == RobotMode.REPORTING
 
-@dataclass(slots=True)
-class RobotTelemetry:
-    """Strictly local telemetry exposed by SwarmBackend (Sim <-> ROS 2 boundary)."""
-
-    robot_id: str
-    node_idx: int
-    x: float
-    y: float
-    theta: float
-    vx: float
-    vy: float
-    temp_c: float
-    dT_dt: float
-    soc: float
-    health: RobotHealthState
-    role: RobotRole
-    assigned_task_id: str | None
-    hop_dist_to_portal: int
-    is_portal: bool
-    is_mobile: bool
-    distress_rate: float
-    unexfil_casualties: int
-    timestamp_s: float
-
-
-@dataclass(slots=True)
-class TargetSighting:
-    """A casualty/target detected by a robot's local sensor FOV."""
-
-    casualty_id: str
-    x: float
-    y: float
-    confidence: float
-    dwell_s: float
-    detected_by: str
-    timestamp_s: float
+    @property
+    def is_returned(self) -> bool:
+        return self.mode == RobotMode.RETURNED
 
 
 @dataclass
 class OccupancyPatch:
-    """Sparse occupancy grid delta emitted by a robot's local sensor."""
+    """Sparse occupancy grid delta exchanged over 1-hop RF edges."""
 
     robot_id: str
     resolution_m: float
@@ -192,71 +84,24 @@ class OccupancyPatch:
         return int(self.values.shape[0])
 
 
-@dataclass
-class Task:
-    """A swarm task node known locally or injected by the portal operator."""
-
-    task_id: str
-    task_type: TaskType
-    x: float
-    y: float
-    priority_bias: float = 0.0
-    operator_current: float = 0.0
-    created_at: float = 0.0
-    source: str = "swarm"
-    assigned_to: str | None = None
-    completed: bool = False
-    orphaned: bool = False
-
-
-@dataclass(slots=True)
-class SpikePacket:
-    """Lightweight spike/control message routed hop-by-hop across RF edges."""
-
-    packet_id: int
-    packet_type: PacketType
-    src_id: str
-    hop_from_id: str
-    dst_id: str | None
-    timestamp_s: float
-    ttl: int = 12
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
 @dataclass(slots=True)
 class SynapseEdge:
-    """Dynamic plastic synaptic link between two neighbor neurons."""
+    """Active 1-hop RF communication link between two robots."""
 
     src_id: str
     dst_id: str
-    weight: float = 1.0
     liveness: float = 1.0
     distance_m: float = 0.0
     last_active_t: float = 0.0
-    delivered_count: int = 0
 
 
 @dataclass(slots=True)
-class FaultEvent:
-    """Recorded fault transition event for evaluation and X-Ray logs."""
+class BaseLinkEvent:
+    """Event emitted by BaseLinkHook placeholders when a robot completes/reports."""
 
-    timestamp_s: float
+    event_type: str
     robot_id: str
-    fault_type: FaultType
-    new_health: RobotHealthState
+    timestamp_s: float
     x: float
     y: float
-    temp_c: float
-
-
-@dataclass(slots=True)
-class GroundTruthCasualty:
-    """Ground-truth casualty used ONLY by simulator physics, oracle teacher, and evaluator."""
-
-    casualty_id: str
-    x: float
-    y: float
-    discovered_by: str | None = None
-    discovered_at: float | None = None
-    exfiltrated: bool = False
-    exfiltrated_at: float | None = None
+    note: str = ""

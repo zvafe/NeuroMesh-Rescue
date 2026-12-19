@@ -1,4 +1,4 @@
-"""Parameter-shared decentralized CT-LIF spiking GNN cell (pure PyTorch scatter/index_add)."""
+"""Parameter-shared decentralized CT-LIF spiking GNN cell for frontier scoring."""
 
 from __future__ import annotations
 
@@ -11,16 +11,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from neuromesh.core.mesh_plasticity import MeshNetwork
-from neuromesh.core.types import RobotHealthState, RobotRole, RobotState
+from neuromesh.core.types import FrontierCandidate, RobotMode, RobotState
 
-NODE_FEAT_DIM = 12
+NODE_FEAT_DIM = 10
 EDGE_FEAT_DIM = 6
-TASK_FEAT_DIM = 6
-ROLE_ORDER = (RobotRole.SCOUT, RobotRole.RELAY, RobotRole.MULE, RobotRole.RETREAT)
+FRONTIER_FEAT_DIM = 8
+MAX_FRONTIERS = 12
 
 
 class ATanSpike(torch.autograd.Function):
-    """Heaviside forward spike with smooth ATan surrogate gradient (alpha=2.0)."""
+    """Heaviside forward spike with smooth ATan surrogate gradient."""
 
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, alpha: float = 2.0) -> torch.Tensor:
@@ -42,7 +42,7 @@ def atan_spike(x: torch.Tensor, alpha: float = 2.0) -> torch.Tensor:
 
 
 class PureGINEConv(nn.Module):
-    """Edge-conditioned GINE message passing using native PyTorch index_add_ (ONNX-friendly)."""
+    """Edge-conditioned GINE message passing using incidence matrix multiplication."""
 
     def __init__(self, hidden_dim: int, edge_dim: int) -> None:
         super().__init__()
@@ -63,12 +63,12 @@ class PureGINEConv(nn.Module):
         edge_index: torch.Tensor,
         edge_attr: torch.Tensor,
     ) -> torch.Tensor:
+        if edge_index.numel() == 0:
+            return self.mlp((1.0 + self.eps) * x)
         src = edge_index[0]
         dst = edge_index[1]
         edge_emb = self.edge_proj(edge_attr)
         msg = F.relu(x[src] + edge_emb)
-        # Incidence matrix MatMul gives exact duplicate-index summation in ONNX opset 17
-        # (unlike legacy ScatterElements/index_add which drops duplicate dst indices).
         node_idx = torch.arange(x.shape[0], device=x.device, dtype=dst.dtype)
         inc = (node_idx.unsqueeze(1) == dst.unsqueeze(0)).to(msg.dtype)
         agg = torch.matmul(inc, msg)
@@ -76,31 +76,30 @@ class PureGINEConv(nn.Module):
 
 
 class NeuroMeshSNNCell(nn.Module):
-    """2-layer CT-LIF spiking message-passing policy with explicit membrane I/O for ONNX."""
+    """2-layer CT-LIF spiking message-passing policy scoring local frontier candidates."""
 
     def __init__(
         self,
         node_dim: int = NODE_FEAT_DIM,
         edge_dim: int = EDGE_FEAT_DIM,
+        frontier_dim: int = FRONTIER_FEAT_DIM,
         hidden_dim: int = 64,
         num_substeps: int = 4,
         beta: float = 0.85,
         threshold: float = 1.0,
         tau_m: float = 5.0,
         alpha_atan: float = 2.0,
-        num_roles: int = 4,
-        task_dim: int = TASK_FEAT_DIM,
     ) -> None:
         super().__init__()
         self.node_dim = int(node_dim)
         self.edge_dim = int(edge_dim)
+        self.frontier_dim = int(frontier_dim)
         self.hidden_dim = int(hidden_dim)
         self.num_substeps = int(num_substeps)
         self.beta = float(beta)
         self.threshold = float(threshold)
         self.tau_m = float(tau_m)
         self.alpha_atan = float(alpha_atan)
-        self.num_roles = int(num_roles)
 
         self.encoder = nn.Sequential(
             nn.Linear(self.node_dim, self.hidden_dim),
@@ -109,14 +108,13 @@ class NeuroMeshSNNCell(nn.Module):
         )
         self.gine1 = PureGINEConv(self.hidden_dim, self.edge_dim)
         self.gine2 = PureGINEConv(self.hidden_dim, self.edge_dim)
-        self.role_head = nn.Sequential(
+        # Scores each candidate frontier conditioned on the robot's spike firing rate
+        # and the local continuous node embedding (smooth gradient path + spiking comms).
+        self.frontier_head = nn.Sequential(
+            nn.Linear(self.hidden_dim * 2 + self.frontier_dim, self.hidden_dim),
+            nn.SiLU(),
             nn.Linear(self.hidden_dim, self.hidden_dim // 2),
-            nn.ReLU(),
-            nn.Linear(self.hidden_dim // 2, self.num_roles),
-        )
-        self.task_head = nn.Sequential(
-            nn.Linear(self.hidden_dim + task_dim, self.hidden_dim // 2),
-            nn.ReLU(),
+            nn.SiLU(),
             nn.Linear(self.hidden_dim // 2, 1),
         )
 
@@ -134,18 +132,23 @@ class NeuroMeshSNNCell(nn.Module):
         u1_in: torch.Tensor,
         u2_in: torch.Tensor,
         dt: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run T_sub LIF substeps with inter-epoch CT membrane decay.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run T_sub LIF substeps with continuous-time membrane decay.
 
         Returns:
-            logits: [N, num_roles] role action logits
-            u1_out: [N, H] updated layer-1 membrane potential
-            u2_out: [N, H] updated layer-2 membrane potential
-            firing_rate: [N, H] mean layer-2 firing rate q_i over T_sub substeps
+            node_embed: [N, 2*H] concatenated (firing_rate, x_enc) per robot
+            u1_out: [N, H]
+            u2_out: [N, H]
+            firing_rate: [N, H] mean layer-2 firing rate over T_sub substeps
+            s2_last: [N, H] last substep spikes (for live inspection)
         """
         decay = torch.exp(-dt / self.tau_m)
-        u1 = u1_in * decay
-        u2 = u2_in * decay
+        if decay.ndim == 0:
+            u1 = u1_in * decay
+            u2 = u2_in * decay
+        else:
+            u1 = u1_in * decay.unsqueeze(-1)
+            u2 = u2_in * decay.unsqueeze(-1)
 
         x_enc = self.encoder(x)
         s1 = torch.zeros_like(u1)
@@ -163,170 +166,185 @@ class NeuroMeshSNNCell(nn.Module):
             s2_sum = s2_sum + s2
 
         firing_rate = s2_sum / float(self.num_substeps)
-        logits = self.role_head(firing_rate)
-        return logits, u1, u2, firing_rate
+        node_embed = torch.cat([firing_rate, x_enc], dim=-1)
+        return node_embed, u1, u2, firing_rate, s2
 
-    def forward_with_traces(
+    def score_frontiers(
         self,
-        x: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_attr: torch.Tensor,
-        u1_in: torch.Tensor,
-        u2_in: torch.Tensor,
-        dt: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """Extended forward returning per-substep spikes & membranes for X-Ray Inspector."""
-        decay = torch.exp(-dt / self.tau_m)
-        u1 = u1_in * decay
-        u2 = u2_in * decay
+        node_embed: torch.Tensor,
+        frontier_feats: torch.Tensor,
+        frontier_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Score [N, K, frontier_dim] candidate frontiers for all N robots simultaneously.
 
-        x_enc = self.encoder(x)
-        s1 = torch.zeros_like(u1)
-        s2 = torch.zeros_like(u2)
-        s2_list: list[torch.Tensor] = []
-        u1_list: list[torch.Tensor] = []
-        u2_list: list[torch.Tensor] = []
-
-        for _ in range(self.num_substeps):
-            h1 = self.gine1(s2, edge_index, edge_attr)
-            u1 = self.beta * u1 + x_enc + h1 - self.threshold * s1
-            s1 = atan_spike(u1 - self.threshold, self.alpha_atan)
-
-            h2 = self.gine2(s1, edge_index, edge_attr)
-            u2 = self.beta * u2 + x_enc + h2 - self.threshold * s2
-            s2 = atan_spike(u2 - self.threshold, self.alpha_atan)
-            s2_list.append(s2)
-            u1_list.append(u1)
-            u2_list.append(u2)
-
-        s2_stack = torch.stack(s2_list, dim=0)  # [T_sub, N, H]
-        firing_rate = s2_stack.mean(dim=0)
-        logits = self.role_head(firing_rate)
-        return {
-            "logits": logits,
-            "u1_out": u1,
-            "u2_out": u2,
-            "firing_rate": firing_rate,
-            "s2_trace": s2_stack,
-            "u1_trace": torch.stack(u1_list, dim=0),
-            "u2_trace": torch.stack(u2_list, dim=0),
-        }
-
-    def score_tasks(self, firing_rate_i: torch.Tensor, task_feats: torch.Tensor) -> torch.Tensor:
-        """Score locally known candidate tasks [M, task_dim] for a single robot i."""
-        m = task_feats.shape[0]
-        q_rep = firing_rate_i.unsqueeze(0).expand(m, -1)
-        return self.task_head(torch.cat([q_rep, task_feats], dim=-1)).squeeze(-1)
+        Returns masked logits [N, K] where invalid entries are set to -1e9.
+        """
+        n, k, _ = frontier_feats.shape
+        emb_exp = node_embed.unsqueeze(1).expand(n, k, -1)
+        inp = torch.cat([emb_exp, frontier_feats], dim=-1)
+        logits = self.frontier_head(inp).squeeze(-1)
+        return logits.masked_fill(~frontier_mask, -1e9)
 
 
-def build_local_graph_tensors(
+def build_local_graph_np(
     robots: dict[str, RobotState],
     mesh: MeshNetwork,
-    width_m: float,
-    height_m: float,
+    frontiers_by_robot: dict[str, list[FrontierCandidate]],
+    arena_scale_m: float,
     r_comm_m: float,
-    temp_ambient_c: float = 25.0,
-    temp_lethal_c: float = 95.0,
-    controllers: dict[str, Any] | None = None,
-    device: torch.device | str = "cpu",
-) -> tuple[list[str], torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build strictly local somatic & 1-hop edge tensors (ZERO global-state leakage).
+    max_speed_mps: float,
+    max_frontiers: int = MAX_FRONTIERS,
+    use_peer_intent: bool = True,
+) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build strictly local numpy graph & frontier tensors for fast CPU rollout / GPU PPO.
 
     Returns:
-        node_ids: ordered list of active radio/portal node IDs
-        x: [N, 12] local somatic features
-        edge_index: [2, E] directed edges (j -> i) strictly from active 1-hop links
-        edge_attr: [E, 6] edge features
+        node_ids: ordered list of robot IDs [N]
+        x_np: [N, NODE_FEAT_DIM]
+        edge_index_np: [2, E] (j -> i)
+        edge_attr_np: [E, EDGE_FEAT_DIM]
+        frontier_feats_np: [N, K, FRONTIER_FEAT_DIM]
+        frontier_mask_np: [N, K] bool
     """
-    node_ids = [
-        rid
-        for rid, r in sorted(robots.items(), key=lambda kv: kv[1].node_idx)
-        if r.is_portal or r.health in (RobotHealthState.ALIVE, RobotHealthState.IMMOBILIZED_RELAY)
-    ]
+    node_ids = [rid for rid, _ in sorted(robots.items(), key=lambda kv: kv[1].node_idx)]
     id_to_idx = {rid: idx for idx, rid in enumerate(node_ids)}
     n = len(node_ids)
-    x_np = np.zeros((n, NODE_FEAT_DIM), dtype=np.float32)
+    norm_s = max(float(arena_scale_m), 1.0)
+    r_comm = max(float(r_comm_m), 1.0)
+    v_max = max(float(max_speed_mps), 0.1)
 
-    t_denom = max(temp_lethal_c - temp_ambient_c, 1e-6)
+    x_np = np.zeros((n, NODE_FEAT_DIM), dtype=np.float32)
+    f_feats = np.zeros((n, max_frontiers, FRONTIER_FEAT_DIM), dtype=np.float32)
+    f_mask = np.zeros((n, max_frontiers), dtype=bool)
+
     for idx, rid in enumerate(node_ids):
         r = robots[rid]
-        frontiers = 0.0
-        if controllers is not None and rid in controllers:
-            frontiers = float(controllers[rid].belief_map.count_frontiers_near(r.x, r.y))
-        op_bias = 0.0
-        known_tasks = mesh.node_known_tasks.get(rid, {})
-        if known_tasks:
-            op_bias = max(t.operator_current + t.priority_bias for t in known_tasks.values())
-
-        hop_norm = 1.0 if r.hop_dist_to_portal >= 999 else min(1.0, r.hop_dist_to_portal / 10.0)
+        cands = frontiers_by_robot.get(rid, [])
+        n_nbrs = len(mesh.neighbors.get(rid, ()))
         x_np[idx] = (
-            r.x / max(width_m, 1e-6),
-            r.y / max(height_m, 1e-6),
+            (r.x - r.start_x) / norm_s,
+            (r.y - r.start_y) / norm_s,
             math.sin(r.theta),
             math.cos(r.theta),
-            (r.temp_c - temp_ambient_c) / t_denom,
-            float(np.clip(r.dT_dt / 10.0, -1.0, 1.0)),
-            r.soc,
-            1.0 if r.is_mobile else 0.0,
-            min(1.0, r.unexfil_casualties / 5.0),
-            hop_norm,
-            min(1.0, frontiers / 80.0),
-            float(np.clip(op_bias / 5.0, -1.0, 1.0)),
+            r.vx / v_max,
+            r.vy / v_max,
+            float(np.clip(r.local_coverage, 0.0, 1.0)),
+            float(min(1.0, math.log1p(r.local_frontier_count) / 4.0)),
+            float(min(1.0, n_nbrs / 8.0)),
+            1.0 if r.mode == RobotMode.REPORTING else 0.0,
         )
+
+        # Build candidate frontier features (strictly local + 1-hop peer beacon info)
+        for k, fc in enumerate(cands[:max_frontiers]):
+            dx = fc.x - r.x
+            dy = fc.y - r.y
+            ang = math.atan2(dy, dx) - r.theta
+            peer_goal_prox = (
+                math.exp(-fc.min_peer_goal_dist_m / 8.0)
+                if (use_peer_intent and fc.min_peer_goal_dist_m < 1e5)
+                else 0.0
+            )
+            peer_pos_prox = (
+                math.exp(-fc.min_peer_pos_dist_m / 8.0)
+                if fc.min_peer_pos_dist_m < 1e5
+                else 0.0
+            )
+            f_feats[idx, k] = (
+                dx / norm_s,
+                dy / norm_s,
+                fc.dist_m / norm_s,
+                math.cos(ang),
+                math.sin(ang),
+                float(min(1.0, math.log1p(fc.size) / 5.0)),
+                float(peer_goal_prox),
+                float(peer_pos_prox),
+            )
+            f_mask[idx, k] = True
 
     src_list: list[int] = []
     dst_list: list[int] = []
     e_list: list[tuple[float, float, float, float, float, float]] = []
 
     for edge in mesh.edges.values():
-        if edge.liveness < mesh.config.theta_dead:
-            continue
         if edge.src_id not in id_to_idx or edge.dst_id not in id_to_idx:
             continue
         ia = id_to_idx[edge.src_id]
         ib = id_to_idx[edge.dst_id]
         ra = robots[edge.src_id]
         rb = robots[edge.dst_id]
-        d_norm = edge.distance_m / max(r_comm_m, 1e-6)
-        w_norm = edge.weight / max(mesh.config.w_max, 1e-6)
+        d_norm = edge.distance_m / r_comm
 
-        # Edge ib -> ia (neighbor b sends spike to robot a)
-        hop_b = 1.0 if rb.hop_dist_to_portal >= 999 else min(1.0, rb.hop_dist_to_portal / 10.0)
+        # Edge ib -> ia (neighbor b -> robot a)
         src_list.append(ib)
         dst_list.append(ia)
-        e_list.append((d_norm, w_norm, edge.liveness, rb.distress_rate, hop_b, 1.0 if rb.is_mobile else 0.0))
-
-        # Edge ia -> ib (neighbor a sends spike to robot b)
-        hop_a = 1.0 if ra.hop_dist_to_portal >= 999 else min(1.0, ra.hop_dist_to_portal / 10.0)
+        e_list.append(
+            (
+                d_norm,
+                (rb.x - ra.x) / r_comm,
+                (rb.y - ra.y) / r_comm,
+                math.sin(rb.theta),
+                math.cos(rb.theta),
+                1.0 if rb.is_exploring else 0.0,
+            )
+        )
+        # Edge ia -> ib (neighbor a -> robot b)
         src_list.append(ia)
         dst_list.append(ib)
-        e_list.append((d_norm, w_norm, edge.liveness, ra.distress_rate, hop_a, 1.0 if ra.is_mobile else 0.0))
+        e_list.append(
+            (
+                d_norm,
+                (ra.x - rb.x) / r_comm,
+                (ra.y - rb.y) / r_comm,
+                math.sin(ra.theta),
+                math.cos(ra.theta),
+                1.0 if ra.is_exploring else 0.0,
+            )
+        )
 
-    if not src_list:
-        # Keep self-loop edge tensor non-empty for stable ONNX/scatter shapes
-        src_list = [0]
-        dst_list = [0]
-        e_list = [(0.0, 1.0, 1.0, 0.0, 0.0, 0.0)]
+    if src_list:
+        edge_index_np = np.array([src_list, dst_list], dtype=np.int64)
+        edge_attr_np = np.array(e_list, dtype=np.float32)
+    else:
+        edge_index_np = np.empty((2, 0), dtype=np.int64)
+        edge_attr_np = np.empty((0, EDGE_FEAT_DIM), dtype=np.float32)
 
-    x_t = torch.from_numpy(x_np).to(device)
-    edge_index_t = torch.tensor([src_list, dst_list], dtype=torch.long, device=device)
-    edge_attr_t = torch.tensor(e_list, dtype=torch.float32, device=device)
-    return node_ids, x_t, edge_index_t, edge_attr_t
+    return node_ids, x_np, edge_index_np, edge_attr_np, f_feats, f_mask
 
 
-def resolve_lateral_inhibition(
-    claims: list[tuple[str, str, float]],
-) -> tuple[dict[str, str], set[str]]:
-    """Deconflict simultaneous task claims: highest bid wins, lower bids are inhibited."""
-    winners: dict[str, tuple[str, float]] = {}
-    inhibited_robots: set[str] = set()
-    for robot_id, task_id, bid in claims:
-        prev = winners.get(task_id)
-        if prev is None or bid > prev[1]:
-            if prev is not None:
-                inhibited_robots.add(prev[0])
-            winners[task_id] = (robot_id, bid)
-        else:
-            inhibited_robots.add(robot_id)
-    assigned = {tid: rid for tid, (rid, _) in winners.items()}
-    return assigned, inhibited_robots
+def build_local_graph_tensors(
+    robots: dict[str, RobotState],
+    mesh: MeshNetwork,
+    frontiers_by_robot: dict[str, list[FrontierCandidate]],
+    arena_scale_m: float,
+    r_comm_m: float,
+    max_speed_mps: float,
+    max_frontiers: int = MAX_FRONTIERS,
+    use_peer_intent: bool = True,
+    device: torch.device | str = "cpu",
+) -> tuple[
+    list[str],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Torch wrapper around build_local_graph_np placing tensors directly on target device."""
+    node_ids, x_np, ei_np, ea_np, ff_np, fm_np = build_local_graph_np(
+        robots=robots,
+        mesh=mesh,
+        frontiers_by_robot=frontiers_by_robot,
+        arena_scale_m=arena_scale_m,
+        r_comm_m=r_comm_m,
+        max_speed_mps=max_speed_mps,
+        max_frontiers=max_frontiers,
+        use_peer_intent=use_peer_intent,
+    )
+    return (
+        node_ids,
+        torch.from_numpy(x_np).to(device),
+        torch.from_numpy(ei_np).to(device),
+        torch.from_numpy(ea_np).to(device),
+        torch.from_numpy(ff_np).to(device),
+        torch.from_numpy(fm_np).to(device),
+    )

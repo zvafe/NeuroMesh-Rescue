@@ -1,4 +1,4 @@
-"""Pure-Python SwarmBackend simulator for N=3..40 micro-UGVs in confined-space topologies."""
+"""Simplified cooperative exploration simulator with retreat-or-link-and-help."""
 
 from __future__ import annotations
 
@@ -9,118 +9,193 @@ from typing import Any
 import numpy as np
 import yaml
 
-from neuromesh.core.backend_interface import SwarmBackend
-from neuromesh.core.types import (
-    FaultEvent,
-    FaultType,
-    GroundTruthCasualty,
-    OccupancyPatch,
-    RobotHealthState,
-    RobotRole,
-    RobotState,
-    RobotTelemetry,
-    TargetSighting,
-)
-from neuromesh.sim.hazards import HazardField
-from neuromesh.sim.local_controller import LocalBeliefMap, LocalController
+from neuromesh.core.hooks import BaseLinkHook, ConservatismConfig
+from neuromesh.core.mesh_plasticity import MeshConfig, MeshNetwork
+from neuromesh.core.snn_cell import MAX_FRONTIERS
+from neuromesh.core.types import FrontierCandidate, RobotMode, RobotState
+from neuromesh.sim.local_controller import LocalController
+from neuromesh.sim.procedural_maps import default_explore_config, generate_procedural_map
 from neuromesh.sim.tunnel_map import TunnelMap
 
 
-class SimBackend(SwarmBackend):
-    """Pure-Python tunnel swarm simulator implementing the SwarmBackend contract."""
+class ExploreSimBackend:
+    """Hazard-free decentralized exploration simulator for studying emergent cooperation."""
 
     def __init__(
         self,
-        config: dict[str, Any],
-        num_robots: int | None = None,
+        tunnel_map: TunnelMap,
+        config: dict[str, Any] | None = None,
+        num_robots: int = 6,
         seed: int = 1000,
+        map_share: bool = True,
+        use_peer_intent: bool = True,
+        conservatism: ConservatismConfig | None = None,
+        base_link_hook: BaseLinkHook | None = None,
+        max_frontiers: int = MAX_FRONTIERS,
     ) -> None:
-        self.config = config
+        self.tunnel_map = tunnel_map
+        self.config = config if config is not None else default_explore_config()
         self.seed = int(seed)
         self.rng = np.random.default_rng(self.seed)
+        self.num_robots = int(num_robots)
+        self.map_share = bool(map_share)
+        self.use_peer_intent = bool(use_peer_intent)
+        self.max_frontiers = int(max_frontiers)
 
-        self.tunnel_map = TunnelMap.from_config(config)
-        self.hazard_field = HazardField.from_config(config, self.tunnel_map, self.rng)
-
-        comm_cfg = config.get("comm", {})
-        self.r_comm_m = float(comm_cfg.get("r_comm_m", 18.0))
+        comm_cfg = self.config.get("comm", {})
+        self.r_comm_m = float(comm_cfg.get("r_comm_m", 16.0))
         self.require_los = bool(comm_cfg.get("require_los", True))
+        self.mesh = MeshNetwork(
+            config=MeshConfig(
+                tau_hb_s=float(comm_cfg.get("tau_hb_s", 1.5)),
+                theta_dead=float(comm_cfg.get("theta_dead", 0.25)),
+            )
+        )
 
-        sensor_cfg = config.get("sensor", {})
-        self.fov_range_m = float(sensor_cfg.get("fov_range_m", 6.0))
-        self.fov_deg = float(sensor_cfg.get("fov_deg", 110.0))
-        self.num_rays = int(sensor_cfg.get("num_rays", 19))
-        self.casualty_detect_dwell_s = float(sensor_cfg.get("casualty_detect_dwell_s", 1.0))
+        sensor_cfg = self.config.get("sensor", {})
+        self.fov_range_m = float(sensor_cfg.get("fov_range_m", 7.0))
+        self.fov_deg = float(sensor_cfg.get("fov_deg", 140.0))
+        self.num_rays = int(sensor_cfg.get("num_rays", 23))
 
-        robot_cfg = config.get("robot", {})
-        self.num_robots = int(num_robots if num_robots is not None else robot_cfg.get("default_count", 20))
-        self.max_speed_mps = float(robot_cfg.get("max_speed_mps", 2.0))
-        self.battery_drain_per_s = float(robot_cfg.get("battery_drain_per_s", 0.0005))
-        self.battery_drain_per_m = float(robot_cfg.get("battery_drain_per_m", 0.0008))
-        self.waypoint_reach_m = float(robot_cfg.get("waypoint_reach_m", 0.75))
+        robot_cfg = self.config.get("robot", {})
+        self.max_speed_mps = float(robot_cfg.get("max_speed_mps", 2.5))
+        self.waypoint_reach_m = float(robot_cfg.get("waypoint_reach_m", 0.85))
+        self.home_reach_m = float(robot_cfg.get("home_reach_m", 2.2))
 
-        mission_cfg = config.get("mission", {})
-        self.horizon_s = float(mission_cfg.get("horizon_s", 240.0))
-        self.default_dt_s = float(mission_cfg.get("dt_s", 0.1))
+        mission_cfg = self.config.get("mission", {})
+        self.horizon_s = float(mission_cfg.get("horizon_s", 90.0))
+        self.default_dt_s = float(mission_cfg.get("dt_s", 0.2))
+        self.decision_interval_s = float(mission_cfg.get("decision_interval_s", 0.8))
+
+        self.conservatism = conservatism if conservatism is not None else ConservatismConfig(0.0)
+        self.base_link_hook = base_link_hook if base_link_hook is not None else BaseLinkHook()
+        self.base_link_hook.reset()
 
         self.time_s = 0.0
         self.step_count = 0
-        self.portal_id = "portal"
+        self.arena_scale_m = float(math.hypot(self.tunnel_map.width_m, self.tunnel_map.height_m))
 
-        # Internal state (strictly isolated from decentralized policy reads)
+        # True union explored grid (ONLY for reward / evaluation / visualization — never given to robots!)
+        self.union_explored = np.full(
+            (self.tunnel_map.height_cells, self.tunnel_map.width_cells), -1, dtype=np.int8
+        )
+        self.union_known_free = 0
+
         self.robots: dict[str, RobotState] = {}
         self.controllers: dict[str, LocalController] = {}
-        self.fault_events: list[FaultEvent] = []
-        self._ground_truth_casualties: dict[str, GroundTruthCasualty] = {}
+        self.frontiers_by_robot: dict[str, list[FrontierCandidate]] = {}
 
-        # Portal Neuron 0 belief map (updated ONLY via multi-hop packets in M1+)
-        self.portal_belief_map = LocalBeliefMap(
-            height_cells=self.tunnel_map.height_cells,
-            width_cells=self.tunnel_map.width_cells,
-            resolution_m=self.tunnel_map.resolution_m,
-        )
-        self.portal_casualties: dict[str, TargetSighting] = {}
-
-        self._init_portal_and_robots()
-        self._init_ground_truth_casualties()
-
-        # Sensor update throttle (optional optimization: update FOV every step or N steps)
+        # Metrics tracking
+        self.t50_s: float | None = None
+        self.t80_s: float | None = None
+        self.t95_s: float | None = None
+        self.t_complete_s: float | None = None
+        self.retreat_rejoin_count = 0
+        self.decision_events = 0
+        self.conflict_events = 0
+        self.dispersion_samples: list[float] = []
+        self._trail_sample_t = 0.0
         self._last_edges: list[tuple[str, str, float]] = []
-        self._edges_dirty = True
+
+        self._init_robots()
+        # Initial 360-ish scan so robots immediately discover starting area & frontiers
+        for rid, robot in self.robots.items():
+            ctrl = self.controllers[rid]
+            old_fov = ctrl.fov_deg
+            ctrl.fov_deg = 360.0
+            ctrl.num_rays = max(ctrl.num_rays, 36)
+            ctrl.update_sensors(robot)
+            ctrl.fov_deg = old_fov
+            ctrl.num_rays = self.num_rays
+            self._merge_into_union(ctrl.belief_map.grid)
+        self._update_mesh_and_sharing(dt=self.default_dt_s)
+        self.refresh_frontiers()
 
     @classmethod
     def from_yaml(
         cls,
         config_path: str | Path,
-        num_robots: int | None = None,
+        num_robots: int = 6,
         seed: int = 1000,
-    ) -> SimBackend:
+        map_share: bool = True,
+        use_peer_intent: bool = True,
+        conservatism: ConservatismConfig | None = None,
+        base_link_hook: BaseLinkHook | None = None,
+        horizon_s: float | None = None,
+    ) -> ExploreSimBackend:
+        """Load geometry/comm/sensor/robot sections from YAML, ignoring any legacy hazards."""
         with Path(config_path).open("r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
-        return cls(cfg, num_robots=num_robots, seed=seed)
-
-    def _init_portal_and_robots(self) -> None:
-        px, py = self.tunnel_map.portal_xy
-        self.robots[self.portal_id] = RobotState(
-            robot_id=self.portal_id,
-            node_idx=0,
-            x=px,
-            y=py,
-            theta=0.0,
-            temp_c=self.hazard_field.ambient_temp_c,
-            soc=1.0,
-            health=RobotHealthState.ALIVE,
-            role=RobotRole.PORTAL,
-            hop_dist_to_portal=0,
-            is_portal=True,
+        tmap = TunnelMap.from_config(cfg)
+        clean_cfg = {
+            "comm": cfg.get("comm", {}),
+            "sensor": {
+                "fov_range_m": max(7.0, float(cfg.get("sensor", {}).get("fov_range_m", 6.0))),
+                "fov_deg": max(140.0, float(cfg.get("sensor", {}).get("fov_deg", 110.0))),
+                "num_rays": max(21, int(cfg.get("sensor", {}).get("num_rays", 19))),
+            },
+            "robot": {
+                "max_speed_mps": float(cfg.get("robot", {}).get("max_speed_mps", 2.5)),
+                "waypoint_reach_m": float(cfg.get("robot", {}).get("waypoint_reach_m", 0.85)),
+                "home_reach_m": 2.5,
+            },
+            "mission": {
+                "dt_s": 0.2,
+                "decision_interval_s": 0.8,
+                "horizon_s": float(
+                    horizon_s if horizon_s is not None else cfg.get("mission", {}).get("horizon_s", 160.0)
+                ),
+            },
+        }
+        return cls(
+            tunnel_map=tmap,
+            config=clean_cfg,
+            num_robots=num_robots,
+            seed=seed,
+            map_share=map_share,
+            use_peer_intent=use_peer_intent,
+            conservatism=conservatism,
+            base_link_hook=base_link_hook,
         )
 
+    @classmethod
+    def from_procedural(
+        cls,
+        num_robots: int = 6,
+        seed: int = 1000,
+        kind: str | None = None,
+        width_m: float = 48.0,
+        height_m: float = 36.0,
+        r_comm_m: float = 16.0,
+        map_share: bool = True,
+        use_peer_intent: bool = True,
+        horizon_s: float = 75.0,
+        conservatism: ConservatismConfig | None = None,
+        base_link_hook: BaseLinkHook | None = None,
+    ) -> ExploreSimBackend:
+        rng = np.random.default_rng(seed)
+        tmap = generate_procedural_map(rng, kind=kind, width_m=width_m, height_m=height_m)
+        cfg = default_explore_config(r_comm_m=r_comm_m)
+        cfg["mission"]["horizon_s"] = float(horizon_s)
+        return cls(
+            tunnel_map=tmap,
+            config=cfg,
+            num_robots=num_robots,
+            seed=seed,
+            map_share=map_share,
+            use_peer_intent=use_peer_intent,
+            conservatism=conservatism,
+            base_link_hook=base_link_hook,
+        )
+
+    def _init_robots(self) -> None:
         sb = self.tunnel_map.spawn_box
         x_range = (float(sb["x_min"]), float(sb["x_max"]))
         y_range = (float(sb["y_min"]), float(sb["y_max"]))
+        px, py = self.tunnel_map.portal_xy
 
-        for i in range(1, self.num_robots + 1):
-            rid = f"R{i:02d}"
+        for i in range(self.num_robots):
+            rid = f"R{i + 1:02d}"
             sx, sy = self.tunnel_map.sample_free_point(
                 self.rng, x_range=x_range, y_range=y_range, inflated=False
             )
@@ -129,13 +204,11 @@ class SimBackend(SwarmBackend):
                 node_idx=i,
                 x=sx,
                 y=sy,
-                theta=float(self.rng.uniform(-0.3, 0.3)),
-                temp_c=self.hazard_field.ambient_temp_c,
-                soc=1.0,
-                health=RobotHealthState.ALIVE,
-                role=RobotRole.SCOUT,
-                hop_dist_to_portal=999,
-                is_portal=False,
+                start_x=px,
+                start_y=py,
+                theta=float(self.rng.uniform(-0.8, 0.8)),
+                mode=RobotMode.EXPLORING,
+                trail=[(sx, sy)],
             )
             self.controllers[rid] = LocalController(
                 robot_id=rid,
@@ -145,261 +218,332 @@ class SimBackend(SwarmBackend):
                 fov_range_m=self.fov_range_m,
                 fov_deg=self.fov_deg,
                 num_rays=self.num_rays,
-                casualty_detect_dwell_s=self.casualty_detect_dwell_s,
             )
 
-    def _init_ground_truth_casualties(self) -> None:
-        h = self.config.get("hazards", {})
-        c_lo, c_hi = h.get("num_casualties_range", [6, 12])
-        n_cas = int(self.rng.integers(c_lo, c_hi + 1))
-        cx_lo, cx_hi = h.get("casualty_x_range", [16.0, self.tunnel_map.width_m - 6.0])
-        for i in range(1, n_cas + 1):
-            cid = f"C{i:02d}"
-            cx, cy = self.tunnel_map.sample_free_point(
-                self.rng, x_range=(float(cx_lo), float(cx_hi)), inflated=True
-            )
-            self._ground_truth_casualties[cid] = GroundTruthCasualty(
-                casualty_id=cid, x=cx, y=cy
-            )
-
-    # ------------------------------------------------------------------
-    # SwarmBackend interface
-    # ------------------------------------------------------------------
-
-    def get_robot_telemetry(self) -> dict[str, RobotTelemetry]:
-        return {rid: r.to_telemetry(self.time_s) for rid, r in self.robots.items()}
-
-    def get_local_detections(self) -> dict[str, list[TargetSighting]]:
-        return {
-            rid: list(ctrl.local_casualties.values())
-            for rid, ctrl in self.controllers.items()
-        }
-
-    def get_local_occupancy_patch(self, robot_id: str) -> OccupancyPatch | None:
-        ctrl = self.controllers.get(robot_id)
-        if ctrl is None:
-            return None
-        return ctrl.belief_map.flush_patch(robot_id, self.time_s)
-
-    def send_waypoint_goal(self, robot_id: str, x: float, y: float, role: str) -> None:
-        robot = self.robots.get(robot_id)
-        ctrl = self.controllers.get(robot_id)
-        if robot is None or ctrl is None or not robot.is_mobile:
-            return
-        try:
-            robot.role = RobotRole(role)
-        except ValueError:
-            pass
-        robot.goal_xy = (float(x), float(y))
-        ctrl.set_goal((robot.x, robot.y), robot.goal_xy)
-
-    def stop_robot(self, robot_id: str) -> None:
-        robot = self.robots.get(robot_id)
-        ctrl = self.controllers.get(robot_id)
-        if robot is not None:
-            robot.vx = 0.0
-            robot.vy = 0.0
-            robot.goal_xy = None
-        if ctrl is not None:
-            ctrl.clear_goal()
-
-    def get_comm_range(self) -> float:
-        return self.r_comm_m
-
-    def get_portal_xy(self) -> tuple[float, float]:
-        return self.tunnel_map.portal_xy
+    def _merge_into_union(self, belief_grid: np.ndarray) -> None:
+        new_free = (self.union_explored == -1) & (belief_grid == 0)
+        if np.any(new_free):
+            self.union_known_free += int(new_free.sum())
+            self.union_explored[new_free] = 0
+        new_wall = (self.union_explored != 1) & (belief_grid == 1)
+        if np.any(new_wall):
+            self.union_explored[new_wall] = 1
 
     def get_active_edges(self) -> list[tuple[str, str, float]]:
-        """Compute active undirected RF edges satisfying dist <= R_comm and wall LOS."""
-        if not self._edges_dirty:
-            return self._last_edges
-
-        active_nodes = [r for r in self.robots.values() if r.is_radio_active]
+        nodes = list(self.robots.values())
         r_comm_sq = self.r_comm_m * self.r_comm_m
         edges: list[tuple[str, str, float]] = []
-        n = len(active_nodes)
         has_los = self.tunnel_map.has_line_of_sight
         req_los = self.require_los
-
+        n = len(nodes)
         for i in range(n):
-            a = active_nodes[i]
-            ax, ay = a.x, a.y
+            a = nodes[i]
             for j in range(i + 1, n):
-                b = active_nodes[j]
-                dx = b.x - ax
-                dy = b.y - ay
+                b = nodes[j]
+                dx = b.x - a.x
+                dy = b.y - a.y
                 dsq = dx * dx + dy * dy
-                if dsq <= r_comm_sq:
-                    if (not req_los) or has_los(ax, ay, b.x, b.y):
-                        edges.append((a.robot_id, b.robot_id, math.sqrt(dsq)))
-
+                if dsq <= r_comm_sq and ((not req_los) or has_los(a.x, a.y, b.x, b.y)):
+                    edges.append((a.robot_id, b.robot_id, math.sqrt(dsq)))
         self._last_edges = edges
-        self._edges_dirty = False
         return edges
 
-    # ------------------------------------------------------------------
-    # Simulation step & fault management
-    # ------------------------------------------------------------------
+    def _update_mesh_and_sharing(self, dt: float) -> None:
+        phys_edges = self.get_active_edges()
+        self.mesh.update(phys_edges, self.robots, self.time_s, dt)
 
-    def step(self, dt: float | None = None, enable_random_faults: bool = True) -> list[FaultEvent]:
-        """Advance simulation physics, sensors, thermal ODE, and faults by dt seconds."""
-        step_dt = float(self.default_dt_s if dt is None else dt)
-        self.time_s += step_dt
-        self.step_count += 1
-        new_faults: list[FaultEvent] = []
+        # Share local belief maps bidirectionally over active 1-hop RF edges
+        if self.map_share:
+            for edge in self.mesh.edges.values():
+                ca = self.controllers[edge.src_id]
+                cb = self.controllers[edge.dst_id]
+                added_a = ca.belief_map.merge_from(cb.belief_map)
+                added_b = cb.belief_map.merge_from(ca.belief_map)
+                if added_a or added_b:
+                    self.mesh.total_patches_shared += 1
+                    # Clear blacklisted frontiers if newly merged info opened a route
+                    ca.unreachable_frontiers.clear()
+                    cb.unreachable_frontiers.clear()
 
-        # Collect ground-truth casualty coordinates once for local sensor range filtering
-        cas_list = list(self._ground_truth_casualties.values())
-        fov_r2 = self.fov_range_m * self.fov_range_m
+    def refresh_frontiers(self) -> dict[str, list[FrontierCandidate]]:
+        """Extract local belief-map frontiers for each robot and annotate 1-hop peer info."""
+        total_free = self.tunnel_map.total_free_cells
+        frontiers: dict[str, list[FrontierCandidate]] = {}
 
         for rid, robot in self.robots.items():
-            if robot.is_portal:
-                robot.last_heartbeat_t = self.time_s
-                continue
-            if robot.health == RobotHealthState.DEAD:
-                robot.vx = 0.0
-                robot.vy = 0.0
-                continue
-
             ctrl = self.controllers[rid]
-
-            # 1. Deterministic local navigation & wall-sliding motion
-            moved = ctrl.step_motion(robot, step_dt)
-
-            # 2. Battery drain
-            drain = self.battery_drain_per_s * step_dt + self.battery_drain_per_m * moved
-            robot.soc = max(0.0, robot.soc - drain)
-
-            # 3. Thermal ODE (1st-order heating/cooling + drive self-heating)
-            new_temp, dT_dt = self.hazard_field.step_robot_temperature(
-                robot.temp_c, robot.x, robot.y, robot.speed, self.time_s, step_dt
+            robot.local_coverage = ctrl.belief_map.coverage_fraction(total_free)
+            cands = ctrl.belief_map.extract_frontiers(
+                robot.x,
+                robot.y,
+                max_candidates=self.max_frontiers,
+                min_cluster_cells=3,
+                blacklisted_cells=ctrl.unreachable_frontiers,
             )
-            robot.temp_c = new_temp
-            robot.dT_dt = dT_dt
-            robot.distress_rate = self.hazard_field.compute_distress_rate(new_temp)
+            nbr_ids = self.mesh.neighbors.get(rid, ())
+            for c in cands:
+                min_pg = 1e6
+                min_pp = 1e6
+                for nid in nbr_ids:
+                    nr = self.robots[nid]
+                    pd = math.hypot(c.x - nr.x, c.y - nr.y)
+                    if pd < min_pp:
+                        min_pp = pd
+                    if nr.goal_xy is not None and nr.is_exploring:
+                        gd = math.hypot(c.x - nr.goal_xy[0], c.y - nr.goal_xy[1])
+                        if gd < min_pg:
+                            min_pg = gd
+                c.min_peer_goal_dist_m = min_pg
+                c.min_peer_pos_dist_m = min_pp
+            robot.local_frontier_count = len(cands)
+            frontiers[rid] = cands
 
-            # 4. Stochastic/thermal fault evaluation (3-mode taxonomy)
-            if enable_random_faults:
-                fault = self.hazard_field.roll_faults(robot, self.time_s, step_dt, self.rng)
-                if fault is not None:
-                    ev = self._apply_fault(robot, fault)
-                    new_faults.append(ev)
-                    if robot.health == RobotHealthState.DEAD:
+        self.frontiers_by_robot = frontiers
+        return frontiers
+
+    def apply_frontier_actions(self, chosen_indices: dict[str, int]) -> None:
+        """Apply per-robot frontier choices and handle retreat-or-link-and-help transitions."""
+        exploring_goals: list[tuple[float, float]] = []
+
+        for rid, robot in self.robots.items():
+            ctrl = self.controllers[rid]
+            cands = self.frontiers_by_robot.get(rid, [])
+            nbr_ids = self.mesh.neighbors.get(rid, ())
+
+            if robot.mode == RobotMode.EXPLORING:
+                if not cands:
+                    # Per-robot local frontier exhaustion -> retreat to start (or link & help!)
+                    robot.mode = RobotMode.REPORTING
+                    self.base_link_hook.on_explore_complete(robot, self.time_s)
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    robot.goal_xy = (robot.start_x, robot.start_y)
+                    continue
+
+                k = int(chosen_indices.get(rid, 0))
+                k = max(0, min(len(cands) - 1, k))
+                fc = cands[k]
+                ok = ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y))
+                if not ok:
+                    # Try fallback nearest reachable candidate
+                    for alt in cands:
+                        if ctrl.set_goal((robot.x, robot.y), (alt.x, alt.y)):
+                            fc = alt
+                            ok = True
+                            break
+                if ok:
+                    robot.goal_xy = (fc.x, fc.y)
+                    exploring_goals.append((fc.x, fc.y))
+                else:
+                    robot.mode = RobotMode.REPORTING
+                    self.base_link_hook.on_explore_complete(robot, self.time_s)
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    robot.goal_xy = (robot.start_x, robot.start_y)
+
+            elif robot.mode == RobotMode.REPORTING:
+                # Retreat-or-link-and-help rule:
+                # If linked with a peer and new frontiers appear (from merged belief)
+                # OR (in no-map-share ablation) a peer is actively exploring nearby, rejoin!
+                rejoin = False
+                if cands:
+                    rejoin = True
+                elif (not self.map_share) and any(
+                    self.robots[nid].is_exploring for nid in nbr_ids
+                ):
+                    rejoin = True
+                if rejoin:
+                    robot.mode = RobotMode.EXPLORING
+                    robot.rejoin_count += 1
+                    self.retreat_rejoin_count += 1
+                    if cands:
+                        k = max(0, min(len(cands) - 1, int(chosen_indices.get(rid, 0))))
+                        fc = cands[k]
+                        if ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y)):
+                            robot.goal_xy = (fc.x, fc.y)
+                            exploring_goals.append((fc.x, fc.y))
+                    else:
+                        # Follow closest actively exploring peer when map sharing is disabled
+                        active_peers = [self.robots[nid] for nid in nbr_ids if self.robots[nid].is_exploring]
+                        if active_peers:
+                            peer = min(
+                                active_peers,
+                                key=lambda p: math.hypot(p.x - robot.x, p.y - robot.y),
+                            )
+                            target = peer.goal_xy if peer.goal_xy is not None else (peer.x, peer.y)
+                            ctrl.set_goal((robot.x, robot.y), target)
+                            robot.goal_xy = target
+                else:
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    robot.goal_xy = (robot.start_x, robot.start_y)
+
+        # Measure frontier-selection conflict rate (fraction of exploring robots picking a goal within 4m of a peer's goal)
+        if len(exploring_goals) >= 2:
+            self.decision_events += len(exploring_goals)
+            for i in range(len(exploring_goals)):
+                gx1, gy1 = exploring_goals[i]
+                for j in range(len(exploring_goals)):
+                    if i == j:
                         continue
+                    gx2, gy2 = exploring_goals[j]
+                    if math.hypot(gx1 - gx2, gy1 - gy2) < 4.0:
+                        self.conflict_events += 1
+                        break
 
-            # 5. Update local sensor FOV occupancy & casualty sightings
-            # Filter strictly to targets within sensor range before passing to LocalController
-            nearby: list[tuple[str, float, float]] = []
-            rx, ry = robot.x, robot.y
-            for c in cas_list:
-                dx = c.x - rx
-                dy = c.y - ry
-                if dx * dx + dy * dy <= fov_r2:
-                    nearby.append((c.casualty_id, c.x, c.y))
+    def step_physics(self, duration_s: float, dt: float | None = None) -> float:
+        """Advance robot motion, FOV sensing, mesh sharing, and reporting checks.
 
-            confirmed = ctrl.update_sensors(robot, self.time_s, step_dt, nearby)
-            for sighting in confirmed:
-                gt = self._ground_truth_casualties[sighting.casualty_id]
-                if gt.discovered_by is None:
-                    gt.discovered_by = rid
-                    gt.discovered_at = self.time_s
+        Returns delta team coverage fraction gained during this interval.
+        """
+        sub_dt = float(self.default_dt_s if dt is None else dt)
+        n_sub = max(1, int(round(duration_s / max(sub_dt, 1e-6))))
+        prev_cov = self.team_coverage()
 
-            robot.last_heartbeat_t = self.time_s
+        for _ in range(n_sub):
+            self.time_s += sub_dt
+            self.step_count += 1
 
-        self._edges_dirty = True
-        return new_faults
+            for rid, robot in self.robots.items():
+                if robot.mode == RobotMode.RETURNED:
+                    robot.vx = 0.0
+                    robot.vy = 0.0
+                    continue
+                ctrl = self.controllers[rid]
+                ctrl.step_motion(robot, sub_dt)
+                ctrl.update_sensors(robot)
+                self._merge_into_union(ctrl.belief_map.grid)
 
-    def _apply_fault(self, robot: RobotState, fault_type: FaultType) -> FaultEvent:
-        robot.fault_type = fault_type
-        robot.fault_time_s = self.time_s
-        robot.vx = 0.0
-        robot.vy = 0.0
-        robot.goal_xy = None
-        robot.assigned_task_id = None
-        ctrl = self.controllers.get(robot.robot_id)
-        if ctrl is not None:
-            ctrl.clear_goal()
+                if robot.mode == RobotMode.REPORTING:
+                    dist_home = math.hypot(robot.x - robot.start_x, robot.y - robot.start_y)
+                    if dist_home <= self.home_reach_m:
+                        robot.mode = RobotMode.RETURNED
+                        robot.reported = True
+                        ctrl.clear_goal()
+                        robot.goal_xy = None
+                        self.base_link_hook.try_establish_base_link(robot, self.time_s)
+                        alive_ids = [r.robot_id for r in self.robots.values() if not r.is_returned]
+                        if alive_ids:
+                            self.base_link_hook.recall_all_alive(alive_ids, self.time_s)
 
-        if fault_type == FaultType.RUBBLE_ROLLOVER:
-            robot.health = RobotHealthState.IMMOBILIZED_RELAY
-            robot.role = RobotRole.IMMOBILIZED_RELAY
-        else:
-            robot.health = RobotHealthState.DEAD
-            robot.distress_rate = 0.0
+            self._update_mesh_and_sharing(dt=sub_dt)
 
-        ev = FaultEvent(
-            timestamp_s=self.time_s,
-            robot_id=robot.robot_id,
-            fault_type=fault_type,
-            new_health=robot.health,
-            x=robot.x,
-            y=robot.y,
-            temp_c=robot.temp_c,
+            self._trail_sample_t += sub_dt
+            if self._trail_sample_t >= 0.6:
+                self._trail_sample_t = 0.0
+                for robot in self.robots.values():
+                    robot.trail.append((robot.x, robot.y))
+                self._record_dispersion()
+
+            cov = self.team_coverage()
+            if self.t50_s is None and cov >= 0.50:
+                self.t50_s = self.time_s
+            if self.t80_s is None and cov >= 0.80:
+                self.t80_s = self.time_s
+            if self.t95_s is None and cov >= 0.95:
+                self.t95_s = self.time_s
+            if self.t_complete_s is None and (cov >= 0.98 or self.all_returned()):
+                self.t_complete_s = self.time_s
+
+            if self.all_returned():
+                break
+
+        self.refresh_frontiers()
+        return self.team_coverage() - prev_cov
+
+    def _record_dispersion(self) -> None:
+        exp_robots = [r for r in self.robots.values() if r.is_exploring]
+        if len(exp_robots) < 2:
+            return
+        dists: list[float] = []
+        for i in range(len(exp_robots)):
+            for j in range(i + 1, len(exp_robots)):
+                dists.append(
+                    math.hypot(
+                        exp_robots[i].x - exp_robots[j].x,
+                        exp_robots[i].y - exp_robots[j].y,
+                    )
+                )
+        self.dispersion_samples.append(float(np.mean(dists)))
+
+    def team_coverage(self) -> float:
+        denom = max(1, self.tunnel_map.total_free_cells)
+        return float(min(1.0, self.union_known_free / denom))
+
+    def all_returned(self) -> bool:
+        return all(r.is_returned for r in self.robots.values())
+
+    def is_done(self) -> bool:
+        return self.time_s >= self.horizon_s or self.all_returned()
+
+    def global_stats_vector(self) -> np.ndarray:
+        """Global team summary vector for the CentralizedCritic ONLY during training."""
+        n = max(1, len(self.robots))
+        frac_exp = sum(1 for r in self.robots.values() if r.is_exploring) / n
+        frac_rep = sum(1 for r in self.robots.values() if r.is_reporting) / n
+        disp = (
+            float(np.mean(self.dispersion_samples[-5:])) / self.arena_scale_m
+            if self.dispersion_samples
+            else 0.0
         )
-        self.fault_events.append(ev)
-        self._edges_dirty = True
-        return ev
+        return np.array(
+            [
+                self.team_coverage(),
+                frac_exp,
+                frac_rep,
+                min(1.0, len(self.robots) / 20.0),
+                min(1.0, self.time_s / max(self.horizon_s, 1.0)),
+                min(1.0, disp),
+            ],
+            dtype=np.float32,
+        )
 
-    def inject_fault(
-        self,
-        robot_id: str,
-        fault_type: FaultType,
-        temp_delta_c: float = 40.0,
-    ) -> None:
-        """Manually inject one of the 3 fault modes or spike robot temperature."""
-        robot = self.robots.get(robot_id)
-        if robot is None or robot.is_portal or robot.health == RobotHealthState.DEAD:
-            return
-        if fault_type == FaultType.THERMAL_BURNOUT and temp_delta_c < 90.0:
-            robot.temp_c = max(robot.temp_c + temp_delta_c, self.hazard_field.temp_lethal_c)
-        self._apply_fault(robot, fault_type)
+    def conservatism_penalty(self, dt_s: float) -> float:
+        """Evaluate conservatism dial hook across robots (strictly 0.0 when conservatism == 0)."""
+        if self.conservatism.conservatism <= 0.0:
+            return 0.0
+        total = 0.0
+        for rid, r in self.robots.items():
+            d = math.hypot(r.x - r.start_x, r.y - r.start_y)
+            connected = len(self.mesh.neighbors.get(rid, ())) > 0
+            total += self.conservatism.compute_penalty(d, connected, dt_s)
+        return total / max(1, len(self.robots))
 
-    def spike_temperature(self, robot_id: str, delta_c: float = 40.0) -> None:
-        """Spike chassis temperature for interactive UI testing without instant kill."""
-        robot = self.robots.get(robot_id)
-        if robot is None or robot.is_portal or robot.health == RobotHealthState.DEAD:
-            return
-        robot.temp_c += float(delta_c)
-        robot.distress_rate = self.hazard_field.compute_distress_rate(robot.temp_c)
-
-    # ------------------------------------------------------------------
-    # Evaluator / Oracle-only readouts (NEVER called by decentralized policy)
-    # ------------------------------------------------------------------
-
-    @property
-    def ground_truth_casualties(self) -> dict[str, GroundTruthCasualty]:
-        return self._ground_truth_casualties
-
-    def record_portal_casualty(self, sighting: TargetSighting) -> bool:
-        """Record a casualty that physically arrived at Portal Neuron 0 via RF hops."""
-        cid = sighting.casualty_id
-        is_new = cid not in self.portal_casualties
-        if is_new:
-            self.portal_casualties[cid] = sighting
-            gt = self._ground_truth_casualties.get(cid)
-            if gt is not None and not gt.exfiltrated:
-                gt.exfiltrated = True
-                gt.exfiltrated_at = self.time_s
+    def summary_metrics(self, mean_firing_rate: float = 0.0) -> dict[str, Any]:
+        """Compute full suite of exploration & emergent-cooperation metrics."""
+        # Trajectory overlap: fraction of visited 2m cells touched by >= 2 robots
+        cell_counts: dict[tuple[int, int], int] = {}
         for ctrl in self.controllers.values():
-            ctrl.mark_casualty_exfiltrated(cid)
-        return is_new
+            for cell in ctrl.visited_cells:
+                cell_counts[cell] = cell_counts.get(cell, 0) + 1
+        total_cells = max(1, len(cell_counts))
+        overlap_cells = sum(1 for c in cell_counts.values() if c >= 2)
+        traj_overlap = overlap_cells / total_cells
 
-    def exfiltrated_recall(self) -> float:
-        total = len(self._ground_truth_casualties)
-        if total == 0:
-            return 1.0
-        return sum(1 for c in self._ground_truth_casualties.values() if c.exfiltrated) / total
+        total_scanned = sum(r.cells_scanned_total for r in self.robots.values())
+        redundant_scan_ratio = total_scanned / max(1, self.union_known_free)
+        total_dist = sum(r.distance_traveled_m for r in self.robots.values())
+        cov_efficiency = (self.union_known_free * (self.tunnel_map.resolution_m ** 2)) / max(
+            1.0, total_dist
+        )
 
-    def portal_map_coverage(self) -> float:
-        return self.portal_belief_map.coverage_fraction(self.tunnel_map.total_free_cells)
-
-    def health_counts(self) -> dict[RobotHealthState, int]:
-        counts = {
-            RobotHealthState.ALIVE: 0,
-            RobotHealthState.IMMOBILIZED_RELAY: 0,
-            RobotHealthState.DEAD: 0,
+        return {
+            "map": self.tunnel_map.name,
+            "seed": self.seed,
+            "num_robots": self.num_robots,
+            "map_share": self.map_share,
+            "use_peer_intent": self.use_peer_intent,
+            "team_coverage": self.team_coverage(),
+            "t50_s": self.t50_s if self.t50_s is not None else self.horizon_s,
+            "t80_s": self.t80_s if self.t80_s is not None else self.horizon_s,
+            "t95_s": self.t95_s if self.t95_s is not None else self.horizon_s,
+            "t_complete_s": self.t_complete_s if self.t_complete_s is not None else self.horizon_s,
+            "trajectory_overlap": float(traj_overlap),
+            "redundant_scan_ratio": float(redundant_scan_ratio),
+            "mean_pairwise_dist_m": float(np.mean(self.dispersion_samples))
+            if self.dispersion_samples
+            else 0.0,
+            "frontier_conflict_rate": float(self.conflict_events / max(1, self.decision_events)),
+            "retreat_rejoin_count": int(self.retreat_rejoin_count),
+            "returned_count": sum(1 for r in self.robots.values() if r.is_returned),
+            "total_distance_m": float(total_dist),
+            "coverage_efficiency_m2_per_m": float(cov_efficiency),
+            "mean_firing_rate": float(mean_firing_rate),
         }
-        for r in self.robots.values():
-            if not r.is_portal:
-                counts[r.health] += 1
-        return counts
