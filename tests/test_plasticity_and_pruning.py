@@ -219,3 +219,70 @@ def test_oracle_teacher_and_aodv_baseline_smoke() -> None:
 
     assert sim2.portal_map_coverage() > 0.0
     assert baseline.mesh.total_packets_delivered_portal > 0
+
+
+def test_exact_exponential_integrator_dt_invariance_and_no_overshoot() -> None:
+    """Exact integrator must be dt-invariant (0.1 vs 2.0) and never overshoot when lam*dt > 1."""
+    w0 = 0.5
+    phi_rate = 2.0
+    lam_eff = 0.6
+    eta = 0.45
+    t_total = 4.0
+
+    # Integrate T=4.0 using dt=0.1 (40 steps)
+    w_fine = w0
+    for _ in range(40):
+        w_fine = MeshNetwork.integrate_stigmergic_weight(w_fine, phi_rate, lam_eff, eta, dt=0.1)
+
+    # Integrate T=4.0 using dt=2.0 (2 steps, where lam_eff * dt = 1.2 > 1.0!)
+    w_coarse = w0
+    for _ in range(2):
+        w_coarse = MeshNetwork.integrate_stigmergic_weight(w_coarse, phi_rate, lam_eff, eta, dt=2.0)
+
+    assert math.isclose(w_fine, w_coarse, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Verify convergence toward exact steady state w* = eta * phi_rate / lam_eff = 1.5
+    w_star = eta * phi_rate / lam_eff
+    w_long = MeshNetwork.integrate_stigmergic_weight(w0, phi_rate, lam_eff, eta, dt=50.0)
+    assert math.isclose(w_long, w_star, rel_tol=1e-6)
+
+    # Large lam_eff * dt = 3.0 with zero traffic clips cleanly to w_min = 0.1
+    w_decay = MeshNetwork.integrate_stigmergic_weight(2.0, 0.0, lam_eff=1.5, eta=eta, dt=2.0)
+    assert math.isclose(w_decay, 0.1, rel_tol=1e-12)
+    # When lam_eff * dt = 1.5 > 1.0, Euler would give 2*(1-1.5)=-1.0 -> clipped to 0.1; exact stays > 0.4!
+    w_decay2 = MeshNetwork.integrate_stigmergic_weight(2.0, 0.0, lam_eff=1.0, eta=eta, dt=1.5)
+    assert w_decay2 > 0.4
+    assert math.isclose(w_decay2, 2.0 * math.exp(-1.5), rel_tol=1e-12)
+
+    # Zero-decay branch (lam_eff < 1e-9)
+    w_zero_lam = MeshNetwork.integrate_stigmergic_weight(1.0, 2.0, lam_eff=0.0, eta=0.25, dt=1.5)
+    assert math.isclose(w_zero_lam, 1.75, rel_tol=1e-12)
+
+
+def test_ack_only_downstream_gating_and_link_drop_no_potentiation() -> None:
+    """Dropped/unacked packets and upstream/non-progressing hops must NOT potentiate w_ij."""
+    sim = SimBackend.from_yaml(MOMAIA_YAML, num_robots=2, seed=1016)
+    sim.robots["portal"].x, sim.robots["portal"].y = 2.0, 6.0
+    sim.robots["R01"].x, sim.robots["R01"].y = 14.0, 6.0
+    sim.robots["R02"].x, sim.robots["R02"].y = 26.0, 6.0
+    sim.r_comm_m = 18.0
+    sim._edges_dirty = True
+
+    cfg = PlasticityConfig(plasticity_enabled=True, eta_hebb=0.3, lambda_0=0.0, link_drop_prob=1.0)
+    mesh = MeshNetwork(config=cfg, portal_id="portal")
+    mesh.update_topology_and_heartbeats(sim.get_active_edges(), sim.robots, timestamp_s=0.0, dt=0.1)
+
+    # Upstream hop (portal -> R01 -> R02) must NOT count as downstream progress
+    assert not mesh.record_acked_downstream("portal", "R01")
+    assert not mesh.record_acked_downstream("R01", "R02")
+    # Downstream hop (R02 -> R01 -> portal) MUST count
+    assert mesh.record_acked_downstream("R02", "R01")
+    mesh._interval_delivered.clear()
+
+    # With link_drop_prob = 1.0, routed packets are dropped (unacked) and w_ij stays unchanged
+    w0 = mesh.edges[("R01", "portal")].weight
+    mesh.enqueue_packet(mesh.new_packet(PacketType.HEARTBEAT, "R01", "portal", timestamp_s=0.1))
+    mesh.route_packets(sim.robots)
+    mesh.update_stigmergic_weights(sim.robots, dt=0.5)
+    assert math.isclose(mesh.edges[("R01", "portal")].weight, w0, rel_tol=1e-12)
+

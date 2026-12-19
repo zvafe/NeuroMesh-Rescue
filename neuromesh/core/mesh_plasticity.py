@@ -1,4 +1,4 @@
-"""Dynamic RF mesh graph, heartbeat pruning, thermal-aware Hebbian plasticity, and spike routing."""
+"""Dynamic RF mesh graph, continuous-time liveness lease attenuation, thermal- & SoC-gated stigmergic link plasticity, and spike routing."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from neuromesh.core.types import (
 
 @dataclass(slots=True)
 class PlasticityConfig:
-    """Parameters governing heartbeat pruning and thermal-aware Hebbian homeostatic synapses."""
+    """Parameters governing continuous-time liveness lease attenuation and stigmergic link plasticity."""
 
     tau_hb_s: float = 1.5
     theta_dead: float = 0.25
@@ -41,6 +41,7 @@ class PlasticityConfig:
     plasticity_enabled: bool = True
     relay_reuse_enabled: bool = True
     norm_packet_scale: float = 5.0
+    link_drop_prob: float = 0.0
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> PlasticityConfig:
@@ -52,6 +53,7 @@ class PlasticityConfig:
             t_ambient_c=float(haz.get("ambient_temp_c", 25.0)),
             t_safe_c=float(haz.get("temp_safe_c", 65.0)),
             t_lethal_c=float(haz.get("temp_lethal_c", 95.0)),
+            link_drop_prob=float(comm.get("link_drop_prob", 0.0)),
         )
 
 
@@ -217,18 +219,59 @@ class MeshNetwork:
         self.recompute_hop_distances(robots)
         return peer_lost_packets
 
-    def update_hebbian_weights(self, robots: dict[str, RobotState], dt: float) -> None:
-        """Update plastic weights w_ij using Hebbian potentiation and thermal/SoC fatigue."""
+    @staticmethod
+    def integrate_stigmergic_weight(
+        w_old: float,
+        phi_rate: float,
+        lam_eff: float,
+        eta: float,
+        dt: float,
+        w_min: float = 0.1,
+        w_max: float = 3.0,
+    ) -> float:
+        """Exact analytical integrator for dw/dt = eta * phi_rate - lam_eff * w over interval dt."""
+        dt = max(0.0, float(dt))
+        if lam_eff >= 1e-9:
+            w_new = (
+                w_old * math.exp(-lam_eff * dt)
+                + (eta * phi_rate / lam_eff) * (-math.expm1(-lam_eff * dt))
+            )
+        else:
+            w_new = w_old + eta * phi_rate * dt
+        return float(np.clip(w_new, w_min, w_max))
+
+    def record_acked_downstream(self, from_id: str, to_id: str) -> bool:
+        """Record an ACKed packet hop ONLY if it strictly progresses toward Portal Neuron 0."""
+        if to_id == self.portal_id:
+            progresses = from_id != self.portal_id
+        else:
+            d_from = self.node_hop_dist.get(from_id, 999)
+            d_to = self.node_hop_dist.get(to_id, 999)
+            progresses = d_to < d_from and d_to < 999
+        if not progresses:
+            return False
+        key = self._edge_key(from_id, to_id)
+        edge = self.edges.get(key)
+        if edge is not None:
+            edge.delivered_count += 1
+            self._interval_delivered[key] = self._interval_delivered.get(key, 0) + 1
+        return True
+
+    def update_stigmergic_weights(self, robots: dict[str, RobotState], dt: float) -> None:
+        """Update stigmergic link weights w_ij via exact exponential integration over dt."""
         cfg = self.config
         if not cfg.plasticity_enabled:
             for edge in self.edges.values():
                 edge.weight = 1.0
             self._interval_delivered.clear()
             return
+        if dt <= 0.0:
+            return
 
         for key, edge in self.edges.items():
-            delivered = self._interval_delivered.pop(key, 0)
-            phi_ij = min(1.0, delivered / max(cfg.norm_packet_scale, 1e-6))
+            acked_downstream = self._interval_delivered.pop(key, 0)
+            # Normalized ACKed downstream traffic rate (packets/s)
+            phi_rate = acked_downstream / max(dt, 1e-9)
 
             ra = robots.get(edge.src_id)
             rb = robots.get(edge.dst_id)
@@ -237,8 +280,18 @@ class MeshNetwork:
             lam_b = self.compute_lambda_eff(rb.temp_c, rb.soc) if rb and not rb.is_portal else cfg.lambda_0
             lam_eff = max(lam_a, lam_b)
 
-            new_w = edge.weight + cfg.eta_hebb * phi_ij - lam_eff * edge.weight * max(0.0, dt)
-            edge.weight = float(np.clip(new_w, cfg.w_min, cfg.w_max))
+            edge.weight = self.integrate_stigmergic_weight(
+                w_old=edge.weight,
+                phi_rate=phi_rate,
+                lam_eff=lam_eff,
+                eta=cfg.eta_hebb,
+                dt=dt,
+                w_min=cfg.w_min,
+                w_max=cfg.w_max,
+            )
+
+    # Backward-compatible alias for earlier callers/tests
+    update_hebbian_weights = update_stigmergic_weights
 
     def get_neighbors(self, node_id: str) -> list[tuple[str, SynapseEdge]]:
         """Return active 1-hop neighbors (neighbor_id, SynapseEdge) for node_id."""
@@ -337,12 +390,10 @@ class MeshNetwork:
         to_id: str,
         pkt: SpikePacket,
         robots: dict[str, RobotState],
+        acked: bool = True,
     ) -> None:
-        key = self._edge_key(from_id, to_id)
-        edge = self.edges.get(key)
-        if edge is not None:
-            edge.delivered_count += 1
-            self._interval_delivered[key] = self._interval_delivered.get(key, 0) + 1
+        if acked:
+            self.record_acked_downstream(from_id, to_id)
         self.total_packets_routed += 1
         if from_id != self.portal_id and from_id in robots and from_id != pkt.src_id:
             robots[from_id].packets_forwarded += 1
@@ -392,12 +443,21 @@ class MeshNetwork:
         portal_belief_merge_cb: Any = None,
         portal_casualty_cb: Any = None,
         max_hops_per_step: int = 8,
+        rng: np.random.Generator | None = None,
     ) -> list[ActivePulse]:
         """Forward queued spike packets strictly along active live RF edges."""
         pulses: list[ActivePulse] = []
         adj = self.get_adjacency()
         pending = list(self._packet_queue)
         self._packet_queue.clear()
+        p_drop = float(np.clip(self.config.link_drop_prob, 0.0, 1.0))
+
+        def _is_dropped() -> bool:
+            if p_drop <= 0.0:
+                return False
+            if rng is not None:
+                return bool(rng.random() < p_drop)
+            return bool(np.random.random() < p_drop)
 
         for pkt in pending:
             if pkt.ttl <= 0:
@@ -407,17 +467,25 @@ class MeshNetwork:
                 # Unicast multi-hop routing (e.g., toward Portal Neuron 0)
                 cur = pkt.hop_from_id
                 hops = 0
+                dropped = False
                 while cur != pkt.dst_id and hops < min(pkt.ttl, max_hops_per_step):
                     nxt = self.select_next_hop(cur, pkt.dst_id, robots)
                     if nxt is None:
-                        # No live path right now: drop/re-retain only if src still alive
                         break
-                    self._record_hop(cur, nxt, pkt, robots)
+                    if _is_dropped():
+                        # Unacked / dropped packet: do NOT potentiate link weight w_ij
+                        self.total_packets_routed += 1
+                        dropped = True
+                        break
+                    self._record_hop(cur, nxt, pkt, robots, acked=True)
                     pulses.append(self.recent_pulses[-1])
                     cur = nxt
                     hops += 1
                     pkt.hop_from_id = cur
                     pkt.ttl -= 1
+
+                if dropped:
+                    continue
 
                 if cur == pkt.dst_id:
                     if pkt.dst_id == self.portal_id:
@@ -431,7 +499,6 @@ class MeshNetwork:
                             if sighting is not None:
                                 portal_casualty_cb(sighting)
                 elif pkt.ttl > 0 and cur != pkt.dst_id:
-                    # Retain in queue only if a route existed briefly or wait for reconnect
                     if self.select_next_hop(cur, pkt.dst_id, robots) is not None:
                         self._packet_queue.append(pkt)
             else:
@@ -453,8 +520,11 @@ class MeshNetwork:
                         seen_nbr = self._seen_flood_ids.setdefault(nbr, set())
                         if pkt.packet_id in seen_nbr:
                             continue
+                        if _is_dropped():
+                            self.total_packets_routed += 1
+                            continue
                         seen_nbr.add(pkt.packet_id)
-                        self._record_hop(cur, nbr, pkt, robots)
+                        self._record_hop(cur, nbr, pkt, robots, acked=True)
                         pulses.append(self.recent_pulses[-1])
                         self._apply_node_task_update(nbr, pkt)
                         if rem_ttl - 1 > 0:

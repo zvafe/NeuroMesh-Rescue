@@ -18,7 +18,7 @@
 
 ### 1.2 Real-World Application & Motivation (The Pitch)
 
-* **Primary Scenario — Post-Fire Highway Tunnel Reconnaissance:** Modeled on **Tunelul Momaia** (Romania’s first bored motorway tunnel on the A1 Sibiu–Pitești corridor): twin parallel tubes (~1.35 km scale-compressed in simulation) linked by three transverse cross-passages (two pedestrian, one vehicle). Following a severe multi-vehicle fire, thick smoke, oxygen depletion, intense heat, and ceiling debris knock out local cameras/sensors and block full-sized fire trucks from entering.
+* **Primary Scenario — Post-Fire Highway Tunnel Reconnaissance:** Modeled on **Tunelul Momaia** (Romania’s first bored motorway tunnel on the A1 Sibiu–Pitești corridor): twin parallel tubes (~1.35 km scale-compressed in simulation) linked by three transverse cross-passages (two pedestrian, one vehicle; *verify exact bore names and cross-passage count against primary CNAIR documentation before camera-ready submission*). Following a severe **multi-vehicle passenger / EV fire** (*note: >7.5 t and dangerous-goods/ADR transports are currently banned in Momaia Tunnel since its Dec. 3, 2026 opening*), thick smoke, oxygen depletion, intense heat, and ceiling debris knock out local cameras/sensors and block full-sized fire trucks from entering.
 * **Mission Objective:** Deploy a swarm of expendable, heat-hardened micro-UGVs from the tunnel portal (`Neuron 0`) to **explore occluded sectors, localize casualties and fire zones, and reliably exfiltrate the fused casualty map back to the portal** before units overheat, flip on rubble, or are destroyed by falling concrete.
 * **Why Fixed Infrastructure & Centralized Control Fail:** Reinforced concrete, curved bores, and fire-damaged repeaters collapse Wi-Fi/GPS range to short line-of-sight hops ($R_{\text{comm}}$). A central orchestrator cannot assume continuous global connectivity—coordination, routing, and fault recovery must emerge strictly from local neighbor interactions.
 * **Domain Generalization (Future Work / Cross-Topology Evaluation):** The exact same graph-structured architecture generalizes zero-shot to **flooded underground mines** (acoustic-range micro-ROVs), petrochemical ballast tanks, and post-earthquake collapsed structures.
@@ -32,32 +32,34 @@
 * **Rubble Rollover / Entrapment (Immobilized-but-Alive):** Robot masks its own motion/search outputs and releases its task, **but stays active in the SNN graph as a static RF relay repeater** bridging dead zones.
 
 
-3. **Thermal-Aware Hebbian Homeostatic Plasticity:** Multi-hop relay links strengthen proportionally to successful packet/spike delivery (forming low-latency exfiltration backbones to the portal), while a temperature- and battery-modulated decay term suppresses overheated relays—automatically shifting traffic across cross-passages into the cooler parallel tube to prevent single-hub burnout.
-4. **Portal-Injected Neuromodulation (Human-on-the-Loop Decentralization):** A master operator at `Neuron 0` can click *"Explore More Here"* (injecting excitatory bias current $I_{\text{ext}}$ that propagates hop-by-hop) and reorder task priorities without violating decentralization or requiring global Wi-Fi.
-5. **Sim-to-Real Verification Contract:** Large-scale multi-seed benchmarking ($N = 15\text{–}30$ robots, 30+ seeds) in pure Python, paired with a ROS 2 Jazzy adapter demonstrating closed-loop transfer onto 3 physical Khepera IV robots under enforced virtual RF range limits.
+3. **Thermal- & SoC-Gated Stigmergic Link Plasticity (`Stigmergic Weight w_ij`):** Multi-hop relay links strengthen proportionally to ACKed downstream packet delivery progressing toward `Neuron 0` via an exact continuous-time exponential integrator over irregular Semi-MDP intervals `dt`, while a temperature- and battery-modulated decay term suppresses overheated relays—automatically shifting traffic across cross-passages into the cooler parallel tube to prevent single-hub burnout.
+4. **Local-Gossip Supervisory Priority Biasing (`Portal Priority Bias`):** A master operator at `Neuron 0` can click *"Explore More Here"* (injecting excitatory bias current $I_{\text{ext}}$ that propagates hop-by-hop via local gossip) and reorder task priorities without violating decentralization or requiring global Wi-Fi.
+5. **Sim-to-Real Verification Contract:** Large-scale multi-seed benchmarking ($N = 15\text{–}30$ robots, 30 disjoint test seeds `9001–9030`) in pure Python, paired with a ROS 2 Jazzy adapter demonstrating closed-loop **3-robot Khepera IV PoC validation** covering **2-hop virtual-RF relaying (`khepera_3 -> khepera_2 -> khepera_1`), continuous-time liveness-lease pruning, and immobilized-as-relay packet forwarding** (not simultaneous parallel cross-passage load balancing + spare explorer rotation).
+
+> **Prior-Art Distinction (`thousif2026deals`, *IEEE TAES* 2026):** `DeALS` runs independent per-robot SNNs with external bidding consensus and zero inter-robot spiking message passing, relay routing, thermal modeling, or fault reuse. `NeuroMesh` couples spiking graph message passing, stigmergic link plasticity, and degraded-mode static-relay reuse inside one decentralized runtime.
 
 ### 1.4 Baselines, Ablations & Quantitative Metrics
 
-All experiments run across **30 disjoint test seeds** (strictly separated from training/validation seeds to prevent selection leakage) on both the **Twin-Bore Tunnel** and an **Unseen Branching Mine** layout for zero-shot generalization:
+All experiments run across **30 disjoint test seeds (`9001–9030`)** (strictly separated from training `1000–1299` / validation `2000–2009` seeds) on both the **Twin-Bore Tunnel** and an **Unseen Branching Mine** layout for zero-shot generalization, under a **Bernoulli link-drop sweep** ($p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$). *Note: `CBBA` and `MAPPO/QMIX` baselines are explicitly deferred to post-SCSS / IEEE SSRR extensions.*
 
 | System Variant | Description | Research Question Answered |
 | --- | --- | --- |
-| **NeuroMesh (Full, Ours)** | CT-LIF spiking mesh + thermal-aware Hebbian plasticity + immobilized relay reuse + CTDE-trained policy | Full system performance |
-| **Ablation A: Fixed-Weight Mesh** | Plasticity disabled ($w_{ij} \equiv 1.0$) | Does thermal-aware Hebbian plasticity improve map exfiltration & prevent relay burnout? |
+| **NeuroMesh (Full, Ours)** | CT-LIF spiking mesh + thermal-/SoC-gated stigmergic link plasticity + immobilized relay reuse + CTDE-trained policy | Full system performance |
+| **Ablation A: Fixed-Weight Mesh** | Stigmergic link plasticity disabled ($w_{ij} \equiv 1.0$) | Does stigmergic link plasticity improve map exfiltration & prevent relay burnout? |
 | **Ablation B: No Relay Reuse** | Flipped/stuck robots treated as completely dead | What is the exact survival/exfiltration gain of keeping immobilized units as repeaters? |
-| **Ablation C: Dense-GNN (Equal Capacity)** | Identical local graph & training pipeline with SiLU activations, no LIF state
-
- | Does continuous-time spiking match dense accuracy at a fraction of synaptic operations? |
+| **Ablation C: Dense-GNN (Equal Capacity)** | Identical local graph & training pipeline with SiLU activations, no LIF state | Does continuous-time spiking match stateless dense accuracy at a fraction of synaptic operations? |
+| **Baseline: GRU-GINE (Stateful Recurrent)** | Equal-capacity (`hidden_dim=44`, ~24.5k params) single-step `GRUCell` + GINE + matched CT decay | Isolates binary 4-substep CT-LIF spiking vs. continuous recurrent memory (`Graph GRU`, IROS 2025; `GRU-NPPO`, TNSE 2026) |
+| **Baseline: T-E-AntHocNet** | Classical adaptive pheromone routing with identical quadratic $T_j$/SoC cost + greedy dispatch | Tests NeuroMesh vs. classical bio-inspired/thermal MANET routing (`AntHocNet`, `ACOLBR`, `Ant Backpressure`, `TARA`, `HTTRP`) |
 | **Baseline 1: AODV + Greedy** | Classical shortest-path hop routing + nearest-unclaimed-task greedy dispatch | Does NeuroMesh outperform standard decentralized networking + heuristics? |
 | **Baseline 2: Global Oracle (Upper Bound)** | Centralized Hungarian/min-cost solver assuming infinite Wi-Fi range and zero latency | How close does decentralized NeuroMesh get to the theoretical omniscient ceiling? |
 
-**Primary Paper Metrics (mean $\pm$ 95% CI, Wilcoxon signed-rank tests):**
+**Primary Paper Metrics (medians, IQRs, bootstrapped 95% CIs, paired Wilcoxon signed-rank tests with Holm–Bonferroni correction):**
 
 * **Exfiltrated Casualty Recall (% @ Portal `Neuron 0`):** Fraction of ground-truth casualties whose coordinates physically arrive at `Neuron 0` within the mission horizon $T_{\max}$ (discoveries lost on destroyed robots before relay count as **0**).
 * **Time to 80% / 100% Casualty Exfiltration ($t_{80}, t_{100}$):** Seconds from launch until confirmed arrival at Portal.
 * **Fault-Recovery Latency (s):** Elapsed time from a robot death/rollover event until a surviving robot claims its orphaned zone or re-establishes the broken relay bridge.
 * **Thermal Burnout Rate & Relay Load Fairness:** Count of preventable overheat deaths + Gini coefficient of packet-forwarding load across robots.
-* **Synaptic Efficiency & Comm Overhead:** Mean firing rate $\bar{S}$, spike packets per exfiltrated casualty, and analytical MAC vs. AC energy ratio (explicitly annotated as an analytical upper bound rather than hardware measurement).
+* **Synaptic Efficiency, Wire Bytes & Analytical Energy Upper Bound:** Mean firing rate $\bar{S}$ compared explicitly against the **0.375 break-even threshold** ($T_{\text{sub}}=4$, conservative operand-dominated `1 AC = 0.667 EMAC`, giving ~`2.50x` at $S^\ast=0.15$, `3.75x` at $S^\ast=0.10$, `7.50x` at $S^\ast=0.05$). Citing `lemaire2022analytical`, `dampfhoffer2023snn` (>95% memory-dominated edge energy), and `yan2026energy` (`arXiv:2409.08290`), 45 nm MAC/AC figures are framed strictly as an **analytical arithmetic upper bound**, not measured CPU/hardware energy savings. Wire payloads use **dense bit-packed encoding** (`32 B` for `64 ch × 1 bit × 4 substeps` vs. `128 B` FP16 [`4.0x`] and `64 B` INT8 [`2.0x`]; naive 1-byte sparse spike-index encoding at 15% firing is `38.4 B > 32 B`).
 
 
 

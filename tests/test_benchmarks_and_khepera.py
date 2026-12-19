@@ -28,10 +28,12 @@ def test_m4_benchmark_and_paper_figs_smoke(tmp_path: Path) -> None:
         num_robots=8,
         horizon_s=4.0,
     )
-    assert len(raw_df) == 2 * 6 * 2  # 2 maps x 6 variants x 2 seeds
+    from neuromesh.eval.run_benchmarks import VARIANTS
+
+    assert len(raw_df) == 2 * len(VARIANTS) * 2  # 2 maps x 10 variants x 2 seeds
     assert (tmp_path / "results" / "benchmark_raw.csv").exists()
     assert (tmp_path / "results" / "benchmark_summary.csv").exists()
-    assert "wilcoxon_p_vs_full" in summary_df.columns
+    assert "wilcoxon_p_holm" in summary_df.columns
 
     generated = generate_figures_and_latex(
         tmp_path / "results" / "benchmark_summary.csv",

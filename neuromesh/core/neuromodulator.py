@@ -1,4 +1,4 @@
-"""Portal Neuron 0 neuromodulation: hotspot current injection and task priority ranking."""
+"""Portal Neuron 0 local-gossip supervisory priority biasing (hotspot injection & task queue ranking)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,10 @@ from neuromesh.core.types import PacketType, TargetSighting, Task, TaskType
 
 
 class PortalNeuromodulator:
-    """Manages operator-injected currents and ranked task queue strictly at Portal Neuron 0."""
+    """Manages operator-injected supervisory priority biases strictly at Portal Neuron 0.
+
+    Propagates updates hop-by-hop via local gossip across active RF links only.
+    """
 
     def __init__(self, mesh: MeshNetwork, portal_id: str = "portal") -> None:
         self.mesh = mesh

@@ -271,13 +271,109 @@ def train_dense_gnn_bc(
     return history
 
 
+def train_gru_gnn_bc(
+    model: nn.Module,
+    episodes: list[list[DemoStep]],
+    epochs: int = 20,
+    lr: float = 5e-4,
+    weight_decay: float = 1e-4,
+    grad_clip: float = 1.0,
+    chunk_len: int = 16,
+    device: str = "cpu",
+) -> dict[str, list[float]]:
+    """Train equal-capacity stateful GRUGNNBaseline on identical BC dataset (truncated BPTT)."""
+    dev = torch.device(device)
+    model.to(dev)
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    history: dict[str, list[float]] = {"loss": [], "acc": []}
+
+    for _ in range(epochs):
+        ep_loss = 0.0
+        correct = 0
+        total = 0
+        n_chunks = 0
+        for episode in episodes:
+            if not episode:
+                continue
+            prev_ids: list[str] = []
+            h_prev = torch.empty((0, model.hidden_dim), device=dev)
+            for start in range(0, len(episode), chunk_len):
+                chunk = episode[start : start + chunk_len]
+                opt.zero_grad()
+                h_prev = h_prev.detach()  # Detach (never reset) across chunks
+                chunk_ce = torch.zeros((), device=dev)
+                valid_steps = 0
+                for step in chunk:
+                    h_in = torch.zeros((len(step.node_ids), model.hidden_dim), device=dev)
+                    prev_map = {rid: idx for idx, rid in enumerate(prev_ids)}
+                    for ci, rid in enumerate(step.node_ids):
+                        pi = prev_map.get(rid)
+                        if pi is not None:
+                            h_in[ci] = h_prev[pi]
+                    dt_t = torch.tensor(step.dt, dtype=torch.float32, device=dev)
+                    logits, h_out = model(
+                        step.x.to(dev),
+                        step.edge_index.to(dev),
+                        step.edge_attr.to(dev),
+                        h_in,
+                        dt_t,
+                    )
+                    prev_ids = step.node_ids
+                    h_prev = h_out
+                    labels = step.labels.to(dev)
+                    valid = labels != -100
+                    if torch.any(valid):
+                        chunk_ce = chunk_ce + F.cross_entropy(logits[valid], labels[valid])
+                        correct += int((logits[valid].argmax(dim=-1) == labels[valid]).sum().item())
+                        total += int(valid.sum().item())
+                        valid_steps += 1
+                if valid_steps == 0:
+                    continue
+                loss = chunk_ce / valid_steps
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                opt.step()
+                ep_loss += float(loss.item())
+                n_chunks += 1
+        history["loss"].append(ep_loss / max(n_chunks, 1))
+        history["acc"].append(correct / max(total, 1))
+    return history
+
+
 def main() -> None:
+    import json
+
+    from neuromesh.baselines.gru_gnn import GRUGNNBaseline
+
     parser = argparse.ArgumentParser(description="Stage 1 BC + DAgger trainer for NeuroMesh SNN")
     parser.add_argument("--map", default="configs/momaia_tunnel.yaml")
     parser.add_argument("--config", default="configs/train_default.yaml")
     parser.add_argument("--out-dir", default="checkpoints")
     parser.add_argument("--num-episodes", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument(
+        "--target-spike-rate",
+        type=float,
+        default=None,
+        help="Override homeostatic target S* (e.g. 0.05, 0.10, 0.15)",
+    )
+    parser.add_argument(
+        "--train-drop-prob",
+        type=float,
+        default=0.0,
+        help="Bernoulli link drop probability during demo collection (e.g. 0.0, 0.05, 0.10)",
+    )
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="Optional suffix tag for non-destructive sweep checkpoint outputs",
+    )
+    parser.add_argument(
+        "--skip-gru",
+        action="store_true",
+        help="Skip training the equal-capacity GRU-GINE baseline",
+    )
     args = parser.parse_args()
 
     with Path(args.config).open("r", encoding="utf-8") as f:
@@ -290,14 +386,24 @@ def main() -> None:
     seed_lo, seed_hi = tcfg["seeds"]["train"]
     n_eps = args.num_episodes or int(bc["num_demo_episodes"])
     n_epochs = args.epochs or int(bc["epochs"])
+    target_fr = (
+        float(args.target_spike_rate)
+        if args.target_spike_rate is not None
+        else float(bc["target_firing_rate"])
+    )
     train_seeds = list(range(seed_lo, min(seed_lo + n_eps, seed_hi + 1)))
+    suffix = f"_{args.tag}" if args.tag else ""
 
-    print(f"[BC] Collecting {len(train_seeds)} teacher episodes from seeds {train_seeds[0]}..{train_seeds[-1]}...")
+    print(
+        f"[BC] Collecting {len(train_seeds)} teacher episodes "
+        f"(seeds {train_seeds[0]}..{train_seeds[-1]}, S*={target_fr:.3f}, p_drop={args.train_drop_prob:.2f})..."
+    )
     episodes = collect_demos(
         args.map,
         train_seeds=train_seeds,
         fleet_size_range=tuple(bc["fleet_size_range"]),
         episode_steps=int(bc["episode_steps"]),
+        link_drop_prob=float(args.train_drop_prob),
     )
 
     snn = NeuroMeshSNNCell(
@@ -319,7 +425,7 @@ def main() -> None:
         weight_decay=float(bc["weight_decay"]),
         grad_clip=float(bc["grad_clip"]),
         chunk_len=int(bc["chunk_len"]),
-        target_firing_rate=float(bc["target_firing_rate"]),
+        target_firing_rate=target_fr,
         lambda_homeo=float(bc["lambda_homeo"]),
     )
     print(f"[BC] Final loss={hist['loss'][-1]:.4f}, acc={hist['acc'][-1]:.3f}, firing_rate={hist['firing_rate'][-1]:.3f}")
@@ -333,7 +439,7 @@ def main() -> None:
             epochs=max(3, n_epochs // 4),
             lr=float(bc["lr"]) * 0.5,
             chunk_len=int(bc["chunk_len"]),
-            target_firing_rate=float(bc["target_firing_rate"]),
+            target_firing_rate=target_fr,
             lambda_homeo=float(bc["lambda_homeo"]),
         )
         print(f"[DAgger {r + 1}] acc={hist['acc'][-1]:.3f}, firing_rate={hist['firing_rate'][-1]:.3f}")
@@ -349,9 +455,56 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(snn.state_dict(), out_dir / "neuromesh_snn_bc.pt")
-    torch.save(dense.state_dict(), out_dir / "dense_gnn_bc.pt")
-    print(f"[Saved] Checkpoints written to {out_dir}")
+    torch.save(snn.state_dict(), out_dir / f"neuromesh_snn_bc{suffix}.pt")
+    torch.save(dense.state_dict(), out_dir / f"dense_gnn_bc{suffix}.pt")
+
+    gru_params = 0
+    gru_acc = None
+    if not args.skip_gru:
+        gru = GRUGNNBaseline(
+            node_dim=mcfg["node_dim"],
+            edge_dim=mcfg["edge_dim"],
+            hidden_dim=44,
+            num_roles=mcfg["num_roles"],
+            tau_m=mcfg["tau_m"],
+        )
+        g_hist = train_gru_gnn_bc(
+            gru,
+            episodes,
+            epochs=max(5, n_epochs // 2),
+            lr=float(bc["lr"]),
+            chunk_len=int(bc["chunk_len"]),
+        )
+        gru_params = sum(p.numel() for p in gru.parameters())
+        gru_acc = g_hist["acc"][-1]
+        print(f"[GRU-GINE BC] Final loss={g_hist['loss'][-1]:.4f}, acc={gru_acc:.3f}, params={gru_params}")
+        torch.save(gru.state_dict(), out_dir / f"gru_gnn_bc{suffix}.pt")
+
+    # Record active configuration snapshot alongside saved checkpoints
+    snapshot = {
+        "map": args.map,
+        "config": args.config,
+        "tag": args.tag,
+        "train_seeds": [train_seeds[0], train_seeds[-1]],
+        "num_episodes": len(train_seeds),
+        "epochs": n_epochs,
+        "target_spike_rate": target_fr,
+        "train_drop_prob": float(args.train_drop_prob),
+        "lambda_homeo": float(bc["lambda_homeo"]),
+        "snn_role_params": sum(
+            p.numel() for n, p in snn.named_parameters() if not n.startswith("task_head")
+        ),
+        "dense_params": sum(p.numel() for p in dense.parameters()),
+        "gru_params": gru_params,
+        "final_snn_acc": hist["acc"][-1],
+        "final_snn_firing_rate": hist["firing_rate"][-1],
+        "final_dense_acc": d_hist["acc"][-1],
+        "final_gru_acc": gru_acc,
+    }
+    (out_dir / f"run_config{suffix}.json").write_text(
+        json.dumps(snapshot, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[Saved] Checkpoints + config snapshot written to {out_dir}")
 
 
 if __name__ == "__main__":

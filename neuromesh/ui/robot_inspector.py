@@ -150,7 +150,7 @@ class RobotInspectorWidget(QWidget):
             badge_str = ", ".join(f"{nid}(w={e.weight:.2f},L={e.liveness:.2f})" for nid, e in nbrs[:6])
         else:
             badge_str = "None (isolated)"
-        self.lbl_neighbors.setText(f"Neighbors: {badge_str}")
+        self.lbl_neighbors.setText(f"Neighbors [Stigmergic w_ij, Lease L_ij]: {badge_str}")
 
         # Update local egocentric FOV + A* path view
         self.fov_robot_item.setData([{"pos": (r.x, r.y)}])

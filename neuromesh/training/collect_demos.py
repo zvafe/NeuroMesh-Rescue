@@ -39,10 +39,13 @@ def collect_oracle_episode(
     epoch_dt: float = 0.5,
     sub_dt: float = 0.1,
     teacher: OracleTeacher | None = None,
+    link_drop_prob: float = 0.0,
 ) -> list[DemoStep]:
     """Run one episode using the privileged OracleTeacher while recording local student obs."""
     sim = SimBackend(sim_cfg, num_robots=num_robots, seed=seed)
-    mesh = MeshNetwork(config=PlasticityConfig.from_config(sim_cfg), portal_id=sim.portal_id)
+    pcfg = PlasticityConfig.from_config(sim_cfg)
+    pcfg.link_drop_prob = float(link_drop_prob)
+    mesh = MeshNetwork(config=pcfg, portal_id=sim.portal_id)
     oracle = teacher if teacher is not None else OracleTeacher()
 
     steps_per_epoch = max(1, int(round(epoch_dt / sub_dt)))
@@ -97,6 +100,7 @@ def collect_demos(
     fleet_size_range: tuple[int, int] = (10, 20),
     episode_steps: int = 40,
     seed_offset: int = 0,
+    link_drop_prob: float = 0.0,
 ) -> list[list[DemoStep]]:
     """Collect multiple episodes across strictly training-split seeds."""
     with Path(map_yaml).open("r", encoding="utf-8") as f:
@@ -112,6 +116,7 @@ def collect_demos(
                 seed=int(s),
                 num_robots=n_rob,
                 num_steps=episode_steps,
+                link_drop_prob=link_drop_prob,
             )
         )
     return episodes

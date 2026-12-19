@@ -113,16 +113,27 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export NeuroMeshSNNCell to ONNX opset 17")
     parser.add_argument("--checkpoint", default="checkpoints/neuromesh_snn_bc.pt")
     parser.add_argument("--out", default="checkpoints/neuromesh_snn.onnx")
+    parser.add_argument("--tag", default=None, help="Optional version tag appended to output filename")
+    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing ONNX file")
     args = parser.parse_args()
+
+    out_path = Path(args.out)
+    if args.tag:
+        out_path = out_path.with_stem(f"{out_path.stem}_{args.tag}")
+    if out_path.exists() and not args.overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite existing ONNX file {out_path}. "
+            "Pass --tag <name>, a new --out path, or --overwrite."
+        )
 
     model = NeuroMeshSNNCell()
     ckpt = Path(args.checkpoint)
     if ckpt.exists():
         model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
         print(f"[ONNX] Loaded checkpoint {ckpt}")
-    out_path = export_snn_to_onnx(model, args.out)
-    max_err, mean_ms = verify_onnx_parity_and_latency(model, out_path)
-    print(f"[ONNX] Exported {out_path} | max_abs_err={max_err:.2e} | CPU latency={mean_ms:.3f} ms/step")
+    exported = export_snn_to_onnx(model, out_path)
+    max_err, mean_ms = verify_onnx_parity_and_latency(model, exported)
+    print(f"[ONNX] Exported {exported} | max_abs_err={max_err:.2e} | CPU latency={mean_ms:.3f} ms/step")
 
 
 if __name__ == "__main__":

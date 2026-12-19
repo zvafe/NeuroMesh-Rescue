@@ -145,7 +145,9 @@ class SwarmDashboard(QMainWindow):
         c_l.addWidget(self.combo_layout)
 
         self.combo_policy = QComboBox()
-        self.combo_policy.addItems(["NeuroMesh", "Fixed-Weight", "AODV+Greedy", "Dense-GNN"])
+        self.combo_policy.addItems(
+            ["NeuroMesh", "Fixed-Weight", "GRU-GINE", "T-E-AntHocNet", "AODV+Greedy", "Dense-GNN"]
+        )
         self.combo_policy.currentTextChanged.connect(self._on_policy_changed)
         c_l.addWidget(QLabel("Policy:"))
         c_l.addWidget(self.combo_policy)
