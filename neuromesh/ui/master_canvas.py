@@ -137,7 +137,9 @@ class MasterCanvasWidget(pg.PlotWidget):
                 0.0,
                 1.0,
             )
-            self.heat_img.setImage(np.transpose(norm_t), autoLevels=False, lut=self._heat_lut)
+            self.heat_img.setImage(
+                np.transpose(norm_t), autoLevels=False, levels=(0.0, 1.0), lut=self._heat_lut
+            )
             self.heat_img.setRect(0.0, 0.0, tmap.width_m, tmap.height_m)
             self.heat_img.show()
 

@@ -38,6 +38,7 @@ def test_dashboard_smoke_and_interactions() -> None:
     assert not win.canvas.show_ground_truth
     win.toggle_ground_truth(True)
     assert win.canvas.show_ground_truth
+    win.canvas.heat_img.render()  # Catches missing levels=() on float heatmap images
     win.toggle_ground_truth(False)
     assert not win.canvas.show_ground_truth
 
