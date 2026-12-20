@@ -328,7 +328,7 @@ def default_explore_config(
     r_comm_m: float = 18.0,
     fov_range_m: float = 8.5,
     fov_deg: float = 150.0,
-    num_rays: int = 23,
+    num_rays: int = 31,
     max_speed_mps: float = 2.8,
 ) -> dict[str, Any]:
     """Default v0.2 config tuned for larger multi-hop arenas (80x60m..100x72m)."""

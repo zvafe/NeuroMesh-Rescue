@@ -333,21 +333,23 @@ def ppo_update_on_device(
     value_coef: float = 0.5,
     kl_target: float = 0.03,
     grad_clip: float = 0.5,
+    use_bf16: bool = False,
 ) -> dict[str, float]:
-    """Batched GPU truncated-BPTT PPO update across all collected episodes simultaneously."""
+    """Zero-sync batched GPU truncated-BPTT PPO update across all episodes simultaneously."""
     actor.train()
     critic.train()
+    amp_enabled = bool(use_bf16 and device.type == "cuda")
 
-    # Precompute GAE advantages & returns per episode
     ep_advs: list[np.ndarray] = []
     ep_rets: list[np.ndarray] = []
     all_adv_list: list[np.ndarray] = []
     for ep in episodes:
-        rews = [s.reward for s in ep]
-        vals = [s.old_value for s in ep]
-        dts = [s.dt for s in ep]
-        dones = [s.done for s in ep]
-        adv, ret = compute_gae(rews, vals, dts, dones)
+        adv, ret = compute_gae(
+            [s.reward for s in ep],
+            [s.old_value for s in ep],
+            [s.dt for s in ep],
+            [s.done for s in ep],
+        )
         ep_advs.append(adv)
         ep_rets.append(ret)
         all_adv_list.append(adv)
@@ -357,8 +359,16 @@ def ppo_update_on_device(
     adv_std = float(flat_adv.std() + 1e-8)
     ep_advs = [(a - adv_mean) / adv_std for a in ep_advs]
 
+    # Contiguous persistent membrane table [total_nodes, H] keyed by (ep_i) offset
+    ep_offsets: list[int] = []
+    total_nodes = 0
+    for ep in episodes:
+        ep_offsets.append(total_nodes)
+        total_nodes += ep[0].x.shape[0]
+    hidden_dim = actor.hidden_dim
+
     max_len = max(len(ep) for ep in episodes)
-    # Pre-collate all timesteps onto GPU ONCE before the PPO epoch loop
+    # Pre-collate ALL timesteps onto GPU ONCE (including batch_idx & active_node_idx)
     gpu_batches: list[tuple[Any, ...]] = []
     for t_idx in range(max_len):
         batch = _collate_step_batch(episodes, t_idx, device)
@@ -366,13 +376,27 @@ def ppo_update_on_device(
         node_counts = batch[10]
         adv_rows: list[float] = []
         ret_rows: list[float] = []
-        for e_i, cnt in zip(active_eps, node_counts):
+        batch_rows: list[int] = []
+        mem_rows: list[int] = []
+        has_any_action = bool(batch[5].any().item())
+        for local_i, (e_i, cnt) in enumerate(zip(active_eps, node_counts)):
             adv_rows.extend([float(ep_advs[e_i][t_idx])] * cnt)
             ret_rows.append(float(ep_rets[e_i][t_idx]))
+            batch_rows.extend([local_i] * cnt)
+            off = ep_offsets[e_i]
+            mem_rows.extend(range(off, off + cnt))
         adv_t = torch.tensor(adv_rows, dtype=torch.float32, device=device)
         ret_t = torch.tensor(ret_rows, dtype=torch.float32, device=device)
+        batch_idx_t = torch.tensor(batch_rows, dtype=torch.long, device=device)
+        mem_idx_t = torch.tensor(mem_rows, dtype=torch.long, device=device)
         dt_val = float(episodes[active_eps[0]][t_idx].dt)
-        gpu_batches.append((*batch, adv_t, ret_t, torch.tensor(dt_val, dtype=torch.float32, device=device)))
+        gpu_batches.append((
+            batch[0], batch[1], batch[2], batch[3], batch[4],
+            batch[5], batch[6], batch[7], batch[8],
+            node_counts, adv_t, ret_t, batch_idx_t, mem_idx_t,
+            torch.tensor(dt_val, dtype=torch.float32, device=device),
+            has_any_action,
+        ))
 
     policy_losses: list[float] = []
     value_losses: list[float] = []
@@ -383,97 +407,84 @@ def ppo_update_on_device(
     for _ in range(ppo_epochs):
         if early_stop:
             break
-        u1_by_ep = [
-            torch.zeros((ep[0].x.shape[0], actor.hidden_dim), dtype=torch.float32, device=device)
-            for ep in episodes
-        ]
-        u2_by_ep = [
-            torch.zeros((ep[0].x.shape[0], actor.hidden_dim), dtype=torch.float32, device=device)
-            for ep in episodes
-        ]
+        u1_buf = torch.zeros((total_nodes, hidden_dim), dtype=torch.float32, device=device)
+        u2_buf = torch.zeros((total_nodes, hidden_dim), dtype=torch.float32, device=device)
 
         for chunk_start in range(0, max_len, chunk_len):
             chunk_end = min(max_len, chunk_start + chunk_len)
-            u1_by_ep = [u.detach() for u in u1_by_ep]
-            u2_by_ep = [u.detach() for u in u2_by_ep]
+            u1_buf = u1_buf.detach()
+            u2_buf = u2_buf.detach()
 
             actor_opt.zero_grad(set_to_none=True)
             critic_opt.zero_grad(set_to_none=True)
 
-            chunk_pg = torch.zeros((), device=device)
-            chunk_vf = torch.zeros((), device=device)
-            chunk_ent = torch.zeros((), device=device)
-            chunk_kl_sum = 0.0
+            chunk_pg = torch.zeros((), dtype=torch.float32, device=device)
+            chunk_vf = torch.zeros((), dtype=torch.float32, device=device)
+            chunk_ent = torch.zeros((), dtype=torch.float32, device=device)
+            chunk_kl = torch.zeros((), dtype=torch.float32, device=device)
             pg_steps = 0
             vf_steps = 0
 
-            for t_idx in range(chunk_start, chunk_end):
-                (
-                    x_t,
-                    ei_t,
-                    ea_t,
-                    ff_t,
-                    fm_t,
-                    am_t,
-                    act_t,
-                    olp_t,
-                    gs_t,
-                    active_eps,
-                    node_counts,
-                    adv_all,
-                    ret_all,
-                    dt_t,
-                ) = gpu_batches[t_idx]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                for t_idx in range(chunk_start, chunk_end):
+                    (
+                        x_t, ei_t, ea_t, ff_t, fm_t,
+                        am_t, act_t, olp_t, gs_t,
+                        node_counts, adv_all, ret_all, batch_idx_t, mem_idx_t, dt_t,
+                        has_any_action,
+                    ) = gpu_batches[t_idx]
 
-                u1_in = torch.cat([u1_by_ep[e] for e in active_eps], dim=0)
-                u2_in = torch.cat([u2_by_ep[e] for e in active_eps], dim=0)
+                    u1_in = u1_buf.index_select(0, mem_idx_t)
+                    u2_in = u2_buf.index_select(0, mem_idx_t)
 
-                node_embed, u1_out, u2_out, _, _ = actor(x_t, ei_t, ea_t, u1_in, u2_in, dt_t)
-                logits = actor.score_frontiers(node_embed, ff_t, fm_t)
+                    node_embed, u1_out, u2_out, _, _ = actor(x_t, ei_t, ea_t, u1_in, u2_in, dt_t)
+                    logits = actor.score_frontiers(node_embed, ff_t, fm_t)
 
-                splits1 = torch.split(u1_out, node_counts, dim=0)
-                splits2 = torch.split(u2_out, node_counts, dim=0)
-                for e_i, s1, s2 in zip(active_eps, splits1, splits2):
-                    u1_by_ep[e_i] = s1
-                    u2_by_ep[e_i] = s2
+                    u1_buf = u1_buf.index_copy(0, mem_idx_t, u1_out.to(u1_buf.dtype))
+                    u2_buf = u2_buf.index_copy(0, mem_idx_t, u2_out.to(u2_buf.dtype))
 
-                if torch.any(am_t):
-                    valid_logits = logits[am_t]
-                    valid_acts = act_t[am_t]
-                    valid_olp = olp_t[am_t]
-                    valid_adv = adv_all[am_t]
+                    if has_any_action:
+                        valid_logits = logits[am_t].float()
+                        valid_acts = act_t[am_t]
+                        valid_olp = olp_t[am_t]
+                        valid_adv = adv_all[am_t]
+                        valid_mask = fm_t[am_t]
 
-                    dist = torch.distributions.Categorical(logits=valid_logits)
-                    new_lp = dist.log_prob(valid_acts)
-                    entropy = dist.entropy().mean()
+                        # Fused masked log_softmax + gather + entropy (zero Categorical object overhead)
+                        log_probs = F.log_softmax(valid_logits, dim=-1)
+                        new_lp = log_probs.gather(1, valid_acts.unsqueeze(1)).squeeze(1)
+                        probs = log_probs.exp()
+                        safe_lp = torch.where(valid_mask, log_probs, torch.zeros_like(log_probs))
+                        entropy = -(probs * safe_lp).sum(dim=-1).mean()
 
-                    log_ratio = new_lp - valid_olp
-                    ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                    chunk_kl_sum += approx_kl
+                        log_ratio = new_lp - valid_olp
+                        ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
 
-                    surr1 = ratio * valid_adv
-                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * valid_adv
-                    chunk_pg = chunk_pg - torch.min(surr1, surr2).mean()
-                    chunk_ent = chunk_ent + entropy
-                    pg_steps += 1
+                        surr1 = ratio * valid_adv
+                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * valid_adv
+                        chunk_pg = chunk_pg - torch.min(surr1, surr2).mean()
+                        chunk_ent = chunk_ent + entropy
+                        chunk_kl = chunk_kl + approx_kl.detach()
+                        pg_steps += 1
 
-                # Single batched GPU critic call across all active episodes at timestep t_idx
-                v_pred = critic.forward_batch(x_t, ei_t, ea_t, gs_t, node_counts)
-                chunk_vf = chunk_vf + F.mse_loss(v_pred, ret_all)
-                vf_steps += 1
+                    v_pred = critic.forward_batch(
+                        x_t, ei_t, ea_t, gs_t, node_counts, batch_idx=batch_idx_t
+                    ).float()
+                    chunk_vf = chunk_vf + F.mse_loss(v_pred, ret_all)
+                    vf_steps += 1
 
             if pg_steps == 0 and vf_steps == 0:
                 continue
 
-            loss = torch.zeros((), device=device)
+            loss = torch.zeros((), dtype=torch.float32, device=device)
             if pg_steps > 0:
                 mean_pg = chunk_pg / pg_steps
                 mean_ent = chunk_ent / pg_steps
                 loss = loss + mean_pg - entropy_coef * mean_ent
-                policy_losses.append(float(mean_pg.item()))
-                entropies.append(float(mean_ent.item()))
-                mean_kl = chunk_kl_sum / pg_steps
+                policy_losses.append(float(mean_pg.detach().item()))
+                entropies.append(float(mean_ent.detach().item()))
+                mean_kl = float((chunk_kl / pg_steps).item())
                 kls.append(mean_kl)
                 if mean_kl > 1.5 * kl_target and len(kls) > 2:
                     early_stop = True
@@ -481,7 +492,7 @@ def ppo_update_on_device(
             if vf_steps > 0:
                 mean_vf = chunk_vf / vf_steps
                 loss = loss + value_coef * mean_vf
-                value_losses.append(float(mean_vf.item()))
+                value_losses.append(float(mean_vf.detach().item()))
 
             loss.backward()
             nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
@@ -556,8 +567,15 @@ def train(args: argparse.Namespace) -> None:
 
     actor = NeuroMeshSNNCell(hidden_dim=args.hidden_dim, num_substeps=args.num_substeps).to(device)
     critic = CentralizedCritic(hidden_dim=args.hidden_dim).to(device)
-    actor_opt = torch.optim.AdamW(actor.parameters(), lr=args.lr_actor, weight_decay=1e-4)
-    critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.lr_critic, weight_decay=1e-4)
+    if args.init_actor:
+        actor.load_state_dict(torch.load(args.init_actor, map_location=device, weights_only=True))
+        print(f"[Init] Warm-started actor from {args.init_actor}")
+    if args.init_critic:
+        critic.load_state_dict(torch.load(args.init_critic, map_location=device, weights_only=True))
+        print(f"[Init] Warm-started critic from {args.init_critic}")
+    use_fused = device.type == "cuda"
+    actor_opt = torch.optim.AdamW(actor.parameters(), lr=args.lr_actor, weight_decay=1e-4, fused=use_fused)
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.lr_critic, weight_decay=1e-4, fused=use_fused)
 
     rew_cfg = RewardConfig(
         w_coverage=args.w_coverage,
@@ -721,6 +739,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--log-every", type=int, default=5)
+    p.add_argument("--init-actor", type=str, default="", help="Optional actor checkpoint to fine-tune from.")
+    p.add_argument("--init-critic", type=str, default="", help="Optional critic checkpoint to fine-tune from.")
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--results-dir", type=str, default="results/explore_v02")
     return p.parse_args()

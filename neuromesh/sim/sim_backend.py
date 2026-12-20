@@ -298,8 +298,16 @@ class ExploreSimBackend:
             for comp in self.mesh.components:
                 if len(comp) < 2:
                     continue
-                # Fast component union using the first robot's belief as accumulator copy
-                acc = self.controllers[comp[0]].belief_map.grid.copy()
+                # Fast skip if every robot in this component already matches the same version
+                first_bm = self.controllers[comp[0]].belief_map
+                if not hasattr(self, "_comp_sig_cache"):
+                    self._comp_sig_cache: dict[tuple[str, ...], tuple[int, ...]] = {}
+                ckey = tuple(comp)
+                sig = (self.mesh.total_links_formed,) + tuple(self.controllers[r].belief_map.version for r in comp)
+                if self._comp_sig_cache.get(ckey) == sig:
+                    continue
+
+                acc = first_bm.grid.copy()
                 changed_any = False
                 contributors: list[str] = []
                 for rid in comp[1:]:
@@ -312,6 +320,7 @@ class ExploreSimBackend:
                         changed_any = True
                         contributors.append(rid)
                 if not changed_any:
+                    self._comp_sig_cache[ckey] = sig
                     continue
                 src_rep = contributors[0] if contributors else comp[0]
                 for rid in comp:
@@ -325,14 +334,22 @@ class ExploreSimBackend:
                         bm.grid[upd] = acc[upd]
                         bm.known_count += int(new_mask.sum())
                         bm.known_free_count += int(was_free.sum())
+                        bm.version += 1
                         ctrl.unreachable_frontiers.clear()
                         self.mesh.total_patches_shared += 1
                         if len(comp) >= 3 and rid != src_rep:
                             self.mesh.record_multihop_delivery(src_rep, rid, self.robots)
+                self._comp_sig_cache[ckey] = (self.mesh.total_links_formed,) + tuple(self.controllers[r].belief_map.version for r in comp)
 
-        # Sync any robot in the BASE_N0 connected component into base_synced_grid
+        # Sync any robot in the BASE_N0 connected component into base_synced_grid (skip unchanged)
+        if not hasattr(self, "_last_base_ver"):
+            self._last_base_ver: dict[str, int] = {}
         for rid in self.mesh.base_component_robots:
-            synced = self._merge_into_base_synced(self.controllers[rid].belief_map.grid)
+            bm = self.controllers[rid].belief_map
+            if self._last_base_ver.get(rid, -1) == bm.version:
+                continue
+            self._last_base_ver[rid] = bm.version
+            synced = self._merge_into_base_synced(bm.grid)
             if synced and self.robots[rid].hop_to_base >= 2:
                 self.mesh.record_multihop_delivery(rid, BASE_ANCHOR_ID, self.robots)
 
@@ -353,19 +370,20 @@ class ExploreSimBackend:
         def _snap_free(wx: float, wy: float) -> tuple[float, float]:
             gx = max(0, min(bm.width_cells - 1, int(math.floor(wx / res))))
             gy = max(0, min(bm.height_cells - 1, int(math.floor(wy / res))))
-            if bm.grid[gy, gx] != 1:
+            if bm.grid[gy, gx] == 0:
                 return ((gx + 0.5) * res, (gy + 0.5) * res)
-            ngx, ngy = bm._nearest_passable(gx, gy)
+            ngx, ngy = bm._nearest_passable(gx, gy, known_free_only=True)
+            if bm.grid[ngy, ngx] == 0:
+                return ((ngx + 0.5) * res, (ngy + 0.5) * res)
+            ngx, ngy = bm._nearest_passable(gx, gy, known_free_only=False)
             return ((ngx + 0.5) * res, (ngy + 0.5) * res)
 
-        # Candidate 1: Chain-extender bridging from closest base-side anchor toward farthest explorer
         explorers = [self.robots[p] for p in peers if self.robots[p].is_exploring]
         if explorers:
             px, py = robot.start_x, robot.start_y
             farthest = max(explorers, key=lambda r: math.hypot(r.x - px, r.y - py))
             f_dist = math.hypot(farthest.x - px, farthest.y - py)
             if f_dist > 0.85 * self.r_comm_m:
-                # Choose an anchor along the chain toward base (either base itself or a lower-hop peer)
                 anchors = [self.robots[p] for p in peers if self.robots[p].hop_to_base < robot.hop_to_base]
                 if robot.is_connected_to_base and anchors:
                     anc = min(anchors, key=lambda r: math.hypot(r.x - farthest.x, r.y - farthest.y))
@@ -375,7 +393,6 @@ class ExploreSimBackend:
                 dx, dy = farthest.x - ax, farthest.y - ay
                 d_af = math.hypot(dx, dy)
                 if d_af > 0.65 * self.r_comm_m:
-                    # Step up to 0.72 * R_comm along the line from anchor toward farthest explorer
                     step = min(0.72 * self.r_comm_m, 0.55 * d_af)
                     tx, ty = _snap_free(ax + (dx / d_af) * step, ay + (dy / d_af) * step)
                     dist_r = math.hypot(tx - robot.x, ty - robot.y)
@@ -386,7 +403,6 @@ class ExploreSimBackend:
                         )
                     )
 
-        # Candidate 2: Stabilize a stretched 1-hop link (peer between 0.65*R_comm and R_comm)
         nbrs = [self.robots[n] for n in self.mesh.robot_neighbors(rid)]
         stretched = [
             nr for nr in nbrs if 0.65 * self.r_comm_m <= math.hypot(nr.x - robot.x, nr.y - robot.y) <= self.r_comm_m
@@ -408,27 +424,36 @@ class ExploreSimBackend:
         return relays[:2]
 
     def refresh_frontiers(self) -> dict[str, list[FrontierCandidate]]:
-        """Extract local belief-map frontiers + dynamic relay-bridge candidates per robot."""
+        """Extract local belief-map frontiers (cached per component!) + relay-bridge candidates."""
         total_free = self.tunnel_map.total_free_cells
         frontiers: dict[str, list[FrontierCandidate]] = {}
         max_f = self.max_frontiers - 2 if (self.enable_relays and self.num_robots >= 3) else self.max_frontiers
 
+        # When map_share=True, all robots in a component share the exact same belief map!
+        # Cluster once per component instead of N times.
+        comp_clusters: dict[int, list[tuple[int, int, float, float, int]]] = {}
         for rid, robot in self.robots.items():
             ctrl = self.controllers[rid]
             robot.local_coverage = ctrl.belief_map.coverage_fraction(total_free)
-            cands = ctrl.belief_map.extract_frontiers(
+            if self.map_share and robot.component_id >= 0:
+                clusters = comp_clusters.get(robot.component_id)
+                if clusters is None:
+                    clusters = ctrl.belief_map.extract_frontier_clusters(min_cluster_cells=3)
+                    comp_clusters[robot.component_id] = clusters
+            else:
+                clusters = ctrl.belief_map.extract_frontier_clusters(min_cluster_cells=3)
+
+            cands = ctrl.belief_map.select_frontiers_from_clusters(
+                clusters,
                 robot.x,
                 robot.y,
                 max_candidates=max_f,
-                min_cluster_cells=3,
                 blacklisted_cells=ctrl.unreachable_frontiers,
             )
             robot.local_frontier_count = len(cands)
-            # Only offer relay bridges when there are still frontiers left in belief map!
             if cands:
                 cands.extend(self._build_relay_candidates(rid, robot, ctrl))
 
-            # Annotate peer proximity across transitive component (or 1-hop when no map_share)
             peer_ids = (
                 self.mesh.component_peers(rid) if self.map_share else self.mesh.robot_neighbors(rid)
             )
@@ -466,16 +491,16 @@ class ExploreSimBackend:
                     # 0 reachable frontiers locally -> retreat to start (or link & help!)
                     robot.mode = RobotMode.REPORTING
                     self.base_link_hook.on_explore_complete(robot, self.time_s)
-                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y), is_home=True)
                     robot.goal_xy = (robot.start_x, robot.start_y)
                     continue
 
                 k = max(0, min(len(cands) - 1, int(chosen_indices.get(rid, 0))))
                 fc = cands[k]
-                ok = ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y))
+                ok = ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y), is_home=False)
                 if not ok:
                     for alt in cands:
-                        if ctrl.set_goal((robot.x, robot.y), (alt.x, alt.y)):
+                        if ctrl.set_goal((robot.x, robot.y), (alt.x, alt.y), is_home=False):
                             fc = alt
                             ok = True
                             break
@@ -489,7 +514,7 @@ class ExploreSimBackend:
                 else:
                     robot.mode = RobotMode.REPORTING
                     self.base_link_hook.on_explore_complete(robot, self.time_s)
-                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y), is_home=True)
                     robot.goal_xy = (robot.start_x, robot.start_y)
 
             elif robot.mode == RobotMode.REPORTING:
@@ -503,7 +528,7 @@ class ExploreSimBackend:
                     if has_frontier_cand:
                         k = max(0, min(len(cands) - 1, int(chosen_indices.get(rid, 0))))
                         fc = cands[k]
-                        if ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y)):
+                        if ctrl.set_goal((robot.x, robot.y), (fc.x, fc.y), is_home=False):
                             robot.goal_xy = (fc.x, fc.y)
                             robot.mode = RobotMode.RELAY if fc.is_relay else RobotMode.EXPLORING
                             if not fc.is_relay:
@@ -513,10 +538,10 @@ class ExploreSimBackend:
                         if active_peers:
                             peer = min(active_peers, key=lambda p: math.hypot(p.x - robot.x, p.y - robot.y))
                             target = peer.goal_xy if peer.goal_xy is not None else (peer.x, peer.y)
-                            ctrl.set_goal((robot.x, robot.y), target)
+                            ctrl.set_goal((robot.x, robot.y), target, is_home=False)
                             robot.goal_xy = target
                 else:
-                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y))
+                    ctrl.set_goal((robot.x, robot.y), (robot.start_x, robot.start_y), is_home=True)
                     robot.goal_xy = (robot.start_x, robot.start_y)
 
         # Bounded frontier conflict rate in [0, 1]
@@ -547,6 +572,8 @@ class ExploreSimBackend:
             self.time_s += sub_dt
             self.step_count += 1
 
+            if not hasattr(self, "_last_union_ver"):
+                self._last_union_ver: dict[str, int] = {}
             for rid, robot in self.robots.items():
                 if robot.mode == RobotMode.RETURNED:
                     robot.vx = 0.0
@@ -556,8 +583,11 @@ class ExploreSimBackend:
                     robot.relay_time_s += sub_dt
                 ctrl = self.controllers[rid]
                 ctrl.step_motion(robot, sub_dt)
-                ctrl.update_sensors(robot)
-                self._merge_into_union(ctrl.belief_map.grid)
+                newly_known = ctrl.update_sensors(robot)
+                bm_ver = ctrl.belief_map.version
+                if newly_known > 0 or self._last_union_ver.get(rid, -1) != bm_ver:
+                    self._merge_into_union(ctrl.belief_map.grid)
+                    self._last_union_ver[rid] = bm_ver
 
                 if robot.mode == RobotMode.REPORTING:
                     dist_home = math.hypot(robot.x - robot.start_x, robot.y - robot.start_y)
@@ -702,6 +732,8 @@ class ExploreSimBackend:
             if self.component_count_samples
             else 1.0,
             "total_messages_relayed": int(self.mesh.total_messages_relayed),
+            "wall_bumps": sum(c.wall_bump_count for c in self.controllers.values()),
+            "stuck_escapes": sum(c.stuck_escape_count for c in self.controllers.values()),
             "total_distance_m": float(total_dist),
             "coverage_efficiency_m2_per_m": float(cov_efficiency),
             "mean_firing_rate": float(mean_firing_rate),

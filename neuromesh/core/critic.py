@@ -56,13 +56,30 @@ class CentralizedCritic(nn.Module):
         edge_attr_global: torch.Tensor,
         global_stats: torch.Tensor,
         node_counts: list[int],
+        batch_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return [B] team state values for a block-diagonal batch of B graphs on GPU."""
         h = self.encoder(x_global)
         h = torch.relu(h + self.gine1(h, edge_index_global, edge_attr_global))
         h = torch.relu(h + self.gine2(h, edge_index_global, edge_attr_global))
-        splits = torch.split(h, node_counts, dim=0)
-        mean_pool = torch.stack([s.mean(dim=0) for s in splits], dim=0)
-        max_pool = torch.stack([s.max(dim=0).values for s in splits], dim=0)
-        feat = torch.cat([mean_pool, max_pool, global_stats], dim=-1)
+        num_graphs = global_stats.shape[0]
+        if batch_idx is None:
+            counts_t = torch.tensor(node_counts, dtype=torch.long, device=h.device)
+            batch_idx = torch.repeat_interleave(
+                torch.arange(num_graphs, dtype=torch.long, device=h.device), counts_t
+            )
+            inv_counts = (1.0 / counts_t.to(h.dtype)).unsqueeze(-1)
+        else:
+            counts_t = torch.zeros(num_graphs, dtype=h.dtype, device=h.device)
+            counts_t.index_add_(0, batch_idx, torch.ones(h.shape[0], dtype=h.dtype, device=h.device))
+            inv_counts = (1.0 / counts_t.clamp(min=1.0)).unsqueeze(-1)
+
+        idx_exp = batch_idx.unsqueeze(-1).expand(-1, h.shape[1])
+        sum_pool = torch.zeros((num_graphs, h.shape[1]), dtype=h.dtype, device=h.device)
+        sum_pool.index_add_(0, batch_idx, h)
+        mean_pool = sum_pool * inv_counts
+
+        max_pool = torch.full((num_graphs, h.shape[1]), float("-inf"), dtype=h.dtype, device=h.device)
+        max_pool.scatter_reduce_(0, idx_exp, h, reduce="amax", include_self=True)
+        feat = torch.cat([mean_pool, max_pool, global_stats.to(h.dtype)], dim=-1)
         return self.value_head(feat).squeeze(-1)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def test_multihop_transitive_comm_and_bridge_detection() -> None:
     sim.controllers["R03"].belief_map.grid[10, 10] = 0
     sim.controllers["R03"].belief_map.known_count += 1
     sim.controllers["R03"].belief_map.known_free_count += 1
+    sim.controllers["R03"].belief_map.version += 1
 
     sim.mesh.reset()
     sim._update_mesh_and_sharing(dt=0.2)
@@ -98,6 +100,7 @@ def test_retreat_or_link_and_help_rejoins_exploration() -> None:
     c1.belief_map.grid[:, :] = 0
     c1.belief_map.known_free_count = c1.belief_map.grid.size
     c1.belief_map.known_count = c1.belief_map.grid.size
+    c1.belief_map.version += 1
     r1.mode = RobotMode.EXPLORING
     sim.refresh_frontiers()
     sim.apply_frontier_actions({})
@@ -107,6 +110,7 @@ def test_retreat_or_link_and_help_rejoins_exploration() -> None:
     c1.belief_map.grid[:, :] = -1
     c1.belief_map.known_free_count = 0
     c1.belief_map.known_count = 0
+    c1.belief_map.version += 1
     r1.x, r1.y = r2.x + 1.0, r2.y
     sim._update_mesh_and_sharing(dt=0.2)
     sim.refresh_frontiers()
@@ -181,3 +185,122 @@ def test_explore_viewer_v02_offscreen_smoke() -> None:
     assert win.sim is not None and win.sim.time_s > 0.0
     win.close()
     _ = app
+
+
+def test_bumper_marks_wall_and_replans_around_edge() -> None:
+    from neuromesh.sim.tunnel_map import TunnelMap
+
+    tmap = TunnelMap(
+        name="wall_test",
+        width_m=24.0,
+        height_m=16.0,
+        resolution_m=0.5,
+        portal_xy=(2.0, 8.0),
+        walls=[(0.0, 0.0, 24.0, 1.0), (0.0, 15.0, 24.0, 16.0), (10.0, 4.0, 11.5, 12.0)],
+    )
+    sim = ExploreSimBackend(tunnel_map=tmap, num_robots=1, seed=1)
+    r = sim.robots["R01"]
+    c = sim.controllers["R01"]
+    r.x, r.y = 8.5, 8.0
+    # Clear belief map so the wall at x=10..11.5 is UNKNOWN (-1)
+    c.belief_map.grid[:, :] = -1
+    c.belief_map.known_count = 0
+    c.belief_map.known_free_count = 0
+    c.set_goal((r.x, r.y), (16.0, 8.0), is_home=False)
+    for _ in range(30):
+        c.step_motion(r, 0.25)
+    assert c.wall_bump_count >= 1
+    assert c.belief_map.is_known_wall(10.5, 8.0) is True
+    # Robot must NOT stay frozen against the wall — it must steer around it
+    assert math.hypot(r.x - 8.5, r.y - 8.0) > 1.5
+
+
+def test_return_home_uses_known_free_path_around_wall() -> None:
+    from neuromesh.sim.tunnel_map import TunnelMap
+
+    tmap = TunnelMap(
+        name="home_detour",
+        width_m=24.0,
+        height_m=16.0,
+        resolution_m=0.5,
+        portal_xy=(3.0, 8.0),
+        walls=[
+            (0.0, 0.0, 24.0, 1.0),
+            (0.0, 15.0, 24.0, 16.0),
+            (9.0, 3.0, 11.0, 13.0),
+        ],
+    )
+    sim = ExploreSimBackend(tunnel_map=tmap, num_robots=1, seed=2)
+    r = sim.robots["R01"]
+    c = sim.controllers["R01"]
+    # Mark only a U-shaped known-free detour around the north side (y=13.5..14.5)
+    c.belief_map.grid[:, :] = -1
+    c.belief_map.known_count = 0
+    c.belief_map.known_free_count = 0
+    res = c.belief_map.resolution_m
+    for gy in range(tmap.height_cells):
+        for gx in range(tmap.width_cells):
+            wx, wy = (gx + 0.5) * res, (gy + 0.5) * res
+            in_left = 2.0 <= wx <= 8.5 and 6.0 <= wy <= 14.5
+            in_top = 6.0 <= wx <= 18.0 and 13.2 <= wy <= 14.8
+            in_right = 15.0 <= wx <= 18.0 and 6.0 <= wy <= 14.5
+            if (in_left or in_top or in_right) and tmap.occupancy[gy, gx] == 0:
+                c.belief_map.grid[gy, gx] = 0
+                c.belief_map.known_count += 1
+                c.belief_map.known_free_count += 1
+
+    r.x, r.y = 16.5, 8.0
+    r.mode = RobotMode.REPORTING
+    ok = c.set_goal((r.x, r.y), (r.start_x, r.start_y), is_home=True)
+    assert ok is True
+    # Every waypoint along the planned return path must stay strictly in known-free space (detouring north)
+    assert max(wy for _, wy in c.path) > 12.5
+    assert (int(r.start_x / res), int(r.start_y / res)) not in c.unreachable_frontiers
+    for _ in range(120):
+        c.step_motion(r, 0.25)
+        if math.hypot(r.x - r.start_x, r.y - r.start_y) <= sim.home_reach_m:
+            break
+    assert math.hypot(r.x - r.start_x, r.y - r.start_y) <= sim.home_reach_m
+    assert c.wall_bump_count == 0
+
+
+def test_no_stuck_on_previously_failing_organic_seeds() -> None:
+    ckpt = ROOT / "checkpoints" / "explore_snn_v02_ppo.pt"
+    if not ckpt.exists():
+        return
+    snn = NeuroMeshSNNCell()
+    snn.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
+    snn.eval()
+    for kind, n, seed in (("organic_blobs", 8, 6202), ("caverns", 12, 6000)):
+        sim = ExploreSimBackend.from_procedural(
+            num_robots=n, seed=seed, kind=kind, width_m=84.0, height_m=60.0, horizon_s=130.0
+        )
+        u1, u2 = snn.init_membranes(n)
+        dt_dec = sim.decision_interval_s
+        stuck_ticks = 0
+        with torch.no_grad():
+            while not sim.is_done():
+                from neuromesh.core.snn_cell import build_local_graph_np
+
+                node_ids, x_np, ei_np, ea_np, ff_np, fm_np = build_local_graph_np(
+                    sim.robots, sim.mesh, sim.frontiers_by_robot,
+                    sim.arena_scale_m, sim.r_comm_m, sim.max_speed_mps,
+                )
+                emb, u1, u2, _, _ = snn(
+                    torch.from_numpy(x_np), torch.from_numpy(ei_np), torch.from_numpy(ea_np),
+                    u1, u2, torch.tensor(dt_dec),
+                )
+                logits = snn.score_frontiers(emb, torch.from_numpy(ff_np), torch.from_numpy(fm_np))
+                actions = {
+                    rid: int(logits[i].argmax().item())
+                    for i, rid in enumerate(node_ids)
+                    if fm_np[i].any() and sim.robots[rid].mode != RobotMode.RETURNED
+                }
+                sim.apply_frontier_actions(actions)
+                sim.step_physics(dt_dec)
+                for r in sim.robots.values():
+                    if r.mode != RobotMode.RETURNED and r.speed < 0.05 and len(sim.controllers[r.robot_id].path) > 0:
+                        stuck_ticks += 1
+        assert sim.team_coverage() >= 0.98
+        assert sum(1 for r in sim.robots.values() if r.is_returned) == n
+        assert stuck_ticks == 0

@@ -62,6 +62,7 @@ class PureGINEConv(nn.Module):
         x: torch.Tensor,
         edge_index: torch.Tensor,
         edge_attr: torch.Tensor,
+        use_incidence: bool = False,
     ) -> torch.Tensor:
         if edge_index.numel() == 0:
             return self.mlp((1.0 + self.eps) * x)
@@ -69,9 +70,13 @@ class PureGINEConv(nn.Module):
         dst = edge_index[1]
         edge_emb = self.edge_proj(edge_attr)
         msg = F.relu(x[src] + edge_emb)
-        node_idx = torch.arange(x.shape[0], device=x.device, dtype=dst.dtype)
-        inc = (node_idx.unsqueeze(1) == dst.unsqueeze(0)).to(msg.dtype)
-        agg = torch.matmul(inc, msg)
+        if use_incidence:
+            node_idx = torch.arange(x.shape[0], device=x.device, dtype=dst.dtype)
+            inc = (node_idx.unsqueeze(1) == dst.unsqueeze(0)).to(msg.dtype)
+            agg = torch.matmul(inc, msg)
+        else:
+            agg = torch.zeros_like(x, dtype=msg.dtype)
+            agg.index_add_(0, dst, msg)
         return self.mlp((1.0 + self.eps) * x + agg)
 
 
