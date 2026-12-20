@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from neuromesh.core.snn_cell import EDGE_FEAT_DIM, NODE_FEAT_DIM, PureGINEConv
 
-GLOBAL_STATS_DIM = 6
+GLOBAL_STATS_DIM = 9
 
 
 class CentralizedCritic(nn.Module):

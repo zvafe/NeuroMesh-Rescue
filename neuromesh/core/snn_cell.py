@@ -1,4 +1,4 @@
-"""Parameter-shared decentralized CT-LIF spiking GNN cell for frontier scoring."""
+"""Parameter-shared decentralized CT-LIF spiking GNN cell (v0.2: multi-hop relay & frontier scoring)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from neuromesh.core.mesh_plasticity import MeshNetwork
+from neuromesh.core.mesh_plasticity import BASE_ANCHOR_ID, MeshNetwork
 from neuromesh.core.types import FrontierCandidate, RobotMode, RobotState
 
-NODE_FEAT_DIM = 10
-EDGE_FEAT_DIM = 6
-FRONTIER_FEAT_DIM = 8
-MAX_FRONTIERS = 12
+NODE_FEAT_DIM = 14
+EDGE_FEAT_DIM = 8
+FRONTIER_FEAT_DIM = 10
+MAX_FRONTIERS = 14  # up to 12 exploration frontiers + up to 2 dynamic relay-bridge candidates
 
 
 class ATanSpike(torch.autograd.Function):
@@ -76,7 +76,11 @@ class PureGINEConv(nn.Module):
 
 
 class NeuroMeshSNNCell(nn.Module):
-    """2-layer CT-LIF spiking message-passing policy scoring local frontier candidates."""
+    """2-layer CT-LIF spiking message-passing policy where each robot is a neuron node.
+
+    With T_sub=4 substeps x 2 GINE layers, spiking messages propagate up to 8 hops
+    across relay chains within a single decision epoch.
+    """
 
     def __init__(
         self,
@@ -108,8 +112,6 @@ class NeuroMeshSNNCell(nn.Module):
         )
         self.gine1 = PureGINEConv(self.hidden_dim, self.edge_dim)
         self.gine2 = PureGINEConv(self.hidden_dim, self.edge_dim)
-        # Scores each candidate frontier conditioned on the robot's spike firing rate
-        # and the local continuous node embedding (smooth gradient path + spiking comms).
         self.frontier_head = nn.Sequential(
             nn.Linear(self.hidden_dim * 2 + self.frontier_dim, self.hidden_dim),
             nn.SiLU(),
@@ -133,15 +135,7 @@ class NeuroMeshSNNCell(nn.Module):
         u2_in: torch.Tensor,
         dt: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run T_sub LIF substeps with continuous-time membrane decay.
-
-        Returns:
-            node_embed: [N, 2*H] concatenated (firing_rate, x_enc) per robot
-            u1_out: [N, H]
-            u2_out: [N, H]
-            firing_rate: [N, H] mean layer-2 firing rate over T_sub substeps
-            s2_last: [N, H] last substep spikes (for live inspection)
-        """
+        """Run T_sub LIF substeps with continuous-time membrane decay."""
         decay = torch.exp(-dt / self.tau_m)
         if decay.ndim == 0:
             u1 = u1_in * decay
@@ -175,10 +169,7 @@ class NeuroMeshSNNCell(nn.Module):
         frontier_feats: torch.Tensor,
         frontier_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Score [N, K, frontier_dim] candidate frontiers for all N robots simultaneously.
-
-        Returns masked logits [N, K] where invalid entries are set to -1e9.
-        """
+        """Score [N, K, frontier_dim] candidates (frontiers + relay bridges) per robot."""
         n, k, _ = frontier_feats.shape
         emb_exp = node_embed.unsqueeze(1).expand(n, k, -1)
         inp = torch.cat([emb_exp, frontier_feats], dim=-1)
@@ -196,16 +187,7 @@ def build_local_graph_np(
     max_frontiers: int = MAX_FRONTIERS,
     use_peer_intent: bool = True,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build strictly local numpy graph & frontier tensors for fast CPU rollout / GPU PPO.
-
-    Returns:
-        node_ids: ordered list of robot IDs [N]
-        x_np: [N, NODE_FEAT_DIM]
-        edge_index_np: [2, E] (j -> i)
-        edge_attr_np: [E, EDGE_FEAT_DIM]
-        frontier_feats_np: [N, K, FRONTIER_FEAT_DIM]
-        frontier_mask_np: [N, K] bool
-    """
+    """Build local somatic, 1-hop RF edge, and candidate action (frontier + relay) tensors."""
     node_ids = [rid for rid, _ in sorted(robots.items(), key=lambda kv: kv[1].node_idx)]
     id_to_idx = {rid: idx for idx, rid in enumerate(node_ids)}
     n = len(node_ids)
@@ -220,7 +202,8 @@ def build_local_graph_np(
     for idx, rid in enumerate(node_ids):
         r = robots[rid]
         cands = frontiers_by_robot.get(rid, [])
-        n_nbrs = len(mesh.neighbors.get(rid, ()))
+        n_nbrs = len(mesh.robot_neighbors(rid))
+        hop_norm = 1.0 if r.hop_to_base >= 999 else min(1.0, r.hop_to_base / 10.0)
         x_np[idx] = (
             (r.x - r.start_x) / norm_s,
             (r.y - r.start_y) / norm_s,
@@ -232,20 +215,23 @@ def build_local_graph_np(
             float(min(1.0, math.log1p(r.local_frontier_count) / 4.0)),
             float(min(1.0, n_nbrs / 8.0)),
             1.0 if r.mode == RobotMode.REPORTING else 0.0,
+            hop_norm,
+            1.0 if r.is_connected_to_base else 0.0,
+            1.0 if r.is_bridge_node else 0.0,
+            1.0 if r.mode == RobotMode.RELAY else 0.0,
         )
 
-        # Build candidate frontier features (strictly local + 1-hop peer beacon info)
         for k, fc in enumerate(cands[:max_frontiers]):
             dx = fc.x - r.x
             dy = fc.y - r.y
             ang = math.atan2(dy, dx) - r.theta
             peer_goal_prox = (
-                math.exp(-fc.min_peer_goal_dist_m / 8.0)
+                math.exp(-fc.min_peer_goal_dist_m / 10.0)
                 if (use_peer_intent and fc.min_peer_goal_dist_m < 1e5)
                 else 0.0
             )
             peer_pos_prox = (
-                math.exp(-fc.min_peer_pos_dist_m / 8.0)
+                math.exp(-fc.min_peer_pos_dist_m / 10.0)
                 if fc.min_peer_pos_dist_m < 1e5
                 else 0.0
             )
@@ -258,14 +244,18 @@ def build_local_graph_np(
                 float(min(1.0, math.log1p(fc.size) / 5.0)),
                 float(peer_goal_prox),
                 float(peer_pos_prox),
+                1.0 if fc.is_relay else 0.0,
+                float(np.clip(fc.relay_gain, 0.0, 1.0)),
             )
             f_mask[idx, k] = True
 
     src_list: list[int] = []
     dst_list: list[int] = []
-    e_list: list[tuple[float, float, float, float, float, float]] = []
+    e_list: list[tuple[float, float, float, float, float, float, float, float]] = []
 
     for edge in mesh.edges.values():
+        if edge.src_id == BASE_ANCHOR_ID or edge.dst_id == BASE_ANCHOR_ID:
+            continue
         if edge.src_id not in id_to_idx or edge.dst_id not in id_to_idx:
             continue
         ia = id_to_idx[edge.src_id]
@@ -273,8 +263,10 @@ def build_local_graph_np(
         ra = robots[edge.src_id]
         rb = robots[edge.dst_id]
         d_norm = edge.distance_m / r_comm
+        hop_a = 1.0 if ra.hop_to_base >= 999 else min(1.0, ra.hop_to_base / 10.0)
+        hop_b = 1.0 if rb.hop_to_base >= 999 else min(1.0, rb.hop_to_base / 10.0)
 
-        # Edge ib -> ia (neighbor b -> robot a)
+        # Edge ib -> ia
         src_list.append(ib)
         dst_list.append(ia)
         e_list.append(
@@ -285,9 +277,11 @@ def build_local_graph_np(
                 math.sin(rb.theta),
                 math.cos(rb.theta),
                 1.0 if rb.is_exploring else 0.0,
+                1.0 if rb.is_relay else 0.0,
+                hop_b,
             )
         )
-        # Edge ia -> ib (neighbor a -> robot b)
+        # Edge ia -> ib
         src_list.append(ia)
         dst_list.append(ib)
         e_list.append(
@@ -298,6 +292,8 @@ def build_local_graph_np(
                 math.sin(ra.theta),
                 math.cos(ra.theta),
                 1.0 if ra.is_exploring else 0.0,
+                1.0 if ra.is_relay else 0.0,
+                hop_a,
             )
         )
 
@@ -348,3 +344,14 @@ def build_local_graph_tensors(
         torch.from_numpy(ff_np).to(device),
         torch.from_numpy(fm_np).to(device),
     )
+
+
+def infer_snn_dims_from_state(state: dict[str, torch.Tensor]) -> dict[str, int]:
+    """Infer architecture dimensions from a checkpoint state_dict (supports v0.1 & v0.2)."""
+    return {
+        "node_dim": int(state["encoder.0.weight"].shape[1]),
+        "hidden_dim": int(state["encoder.0.weight"].shape[0]),
+        "edge_dim": int(state["gine1.edge_proj.0.weight"].shape[1]),
+        "frontier_dim": int(state["frontier_head.0.weight"].shape[1])
+        - 2 * int(state["encoder.0.weight"].shape[0]),
+    }

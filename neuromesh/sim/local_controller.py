@@ -267,7 +267,7 @@ class LocalBeliefMap:
         self,
         start_xy: tuple[float, float],
         goal_xy: tuple[float, float],
-        max_expansions: int = 3500,
+        max_expansions: int = 6500,
     ) -> list[tuple[float, float]]:
         """Optimistic 8-connected A* on local belief map (unknown=free, known-wall=blocked).
 

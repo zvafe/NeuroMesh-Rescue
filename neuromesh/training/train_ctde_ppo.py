@@ -37,10 +37,11 @@ from neuromesh.sim.sim_backend import ExploreSimBackend
 
 @dataclass(slots=True)
 class RewardConfig:
-    """Pure courageous exploration reward (NO spike-count penalty)."""
+    """Pure courageous exploration + multi-hop connected sync reward (NO spike-count penalty)."""
 
-    w_coverage: float = 100.0
-    w_step_s: float = 0.12
+    w_coverage: float = 70.0
+    w_base_synced_cov: float = 40.0
+    w_step_s: float = 0.08
     w_complete_bonus: float = 15.0
     complete_threshold: float = 0.95
     conservatism: float = 0.0
@@ -136,7 +137,6 @@ def _rollout_episode_worker(args: dict[str, Any]) -> dict[str, Any]:
 
     seed = int(args["seed"])
     num_robots = int(args["num_robots"])
-    rng = np.random.default_rng(seed)
     rew_cfg = RewardConfig(**args["reward_cfg"])
     conservatism_cfg = ConservatismConfig(conservatism=rew_cfg.conservatism)
 
@@ -149,6 +149,7 @@ def _rollout_episode_worker(args: dict[str, Any]) -> dict[str, Any]:
         r_comm_m=float(args["r_comm_m"]),
         map_share=bool(args["map_share"]),
         use_peer_intent=bool(args["use_peer_intent"]),
+        enable_relays=bool(args["enable_relays"]),
         horizon_s=float(args["horizon_s"]),
         conservatism=conservatism_cfg,
     )
@@ -194,11 +195,9 @@ def _rollout_episode_worker(args: dict[str, Any]) -> dict[str, Any]:
             for i, rid in enumerate(node_ids):
                 r = sim.robots[rid]
                 has_cands = bool(fm_np[i].any())
-                # Sample stochastic action when robot has frontiers and is exploring (or can rejoin)
-                if has_cands and r.mode in (RobotMode.EXPLORING, RobotMode.REPORTING):
+                if has_cands and r.mode in (RobotMode.EXPLORING, RobotMode.RELAY, RobotMode.REPORTING):
                     dist = torch.distributions.Categorical(logits=logits[i])
                     act = int(dist.sample().item())
-                    # Only record PPO gradient for robots with >=2 choices (real decision)
                     if int(fm_np[i].sum()) >= 2:
                         action_mask_np[i] = True
                         old_lp_np[i] = float(dist.log_prob(torch.tensor(act)).item())
@@ -206,9 +205,13 @@ def _rollout_episode_worker(args: dict[str, Any]) -> dict[str, Any]:
                     chosen_dict[rid] = act
 
             sim.apply_frontier_actions(chosen_dict)
-            delta_cov = sim.step_physics(dt_dec)
+            delta_cov, delta_base_cov = sim.step_physics(dt_dec)
 
-            reward = rew_cfg.w_coverage * delta_cov - rew_cfg.w_step_s * dt_dec
+            reward = (
+                rew_cfg.w_coverage * delta_cov
+                + rew_cfg.w_base_synced_cov * delta_base_cov
+                - rew_cfg.w_step_s * dt_dec
+            )
             if (not completed_bonus_given) and (
                 sim.team_coverage() >= rew_cfg.complete_threshold or sim.all_returned()
             ):
@@ -501,21 +504,23 @@ def _save_training_curves(history: list[dict[str, Any]], out_path: Path) -> None
     if not history:
         return
     its = [h["iteration"] for h in history]
-    fig, axes = plt.subplots(2, 3, figsize=(14, 7.5), dpi=130)
-    fig.suptitle("NeuroMesh CTDE PPO — Emergent Cooperative Exploration", fontsize=13)
+    fig, axes = plt.subplots(2, 4, figsize=(16.5, 7.2), dpi=130)
+    fig.suptitle("NeuroMesh v0.2 CTDE PPO — Multi-Hop Relay & Cooperative Exploration", fontsize=13)
 
     series = [
         ("mean_return", "Episode Return", "#2ecc71"),
         ("mean_coverage", "Team Coverage", "#3498db"),
+        ("mean_base_synced_cov", "Base-Synced Coverage (multi-hop)", "#1abc9c"),
         ("mean_t80_s", "Time to 80% Coverage (s)", "#e67e22"),
-        ("mean_redundant_scan", "Redundant Scan Ratio", "#e74c3c"),
+        ("mean_max_hops", "Max Active Hops to Base", "#f1c40f"),
+        ("mean_active_relays", "Mean Active Relay Robots", "#e74c3c"),
         ("mean_firing_rate", "Mean SNN Firing Rate", "#9b59b6"),
-        ("mean_rejoins", "Retreat->Rejoin Events", "#1abc9c"),
+        ("mean_msgs_relayed", "Messages Relayed / Episode", "#00d2ff"),
     ]
     for ax, (key, title, color) in zip(axes.flat, series):
         vals = [h[key] for h in history]
-        ax.plot(its, vals, color=color, linewidth=1.8, alpha=0.85)
-        ax.set_title(title, fontsize=10)
+        ax.plot(its, vals, color=color, linewidth=1.8, alpha=0.88)
+        ax.set_title(title, fontsize=9.8)
         ax.set_xlabel("PPO Iteration")
         ax.grid(True, alpha=0.25)
 
@@ -540,8 +545,9 @@ def train(args: argparse.Namespace) -> None:
 
     n_workers = args.workers if args.workers > 0 else max(1, (os.cpu_count() or 4) - 2)
     print(
-        f"[Workers] Parallel rollout workers: {n_workers} | "
-        f"episodes/iter: {args.episodes_per_iter} | N choices: {args.robot_counts}"
+        f"[v0.2] Workers: {n_workers} | eps/iter: {args.episodes_per_iter} | "
+        f"map: {args.width_m:.0f}x{args.height_m:.0f}m | R_comm: {args.r_comm_m:.0f}m | "
+        f"N: {args.robot_counts} | relays={not args.no_relays}"
     )
 
     torch.manual_seed(args.seed)
@@ -555,6 +561,7 @@ def train(args: argparse.Namespace) -> None:
 
     rew_cfg = RewardConfig(
         w_coverage=args.w_coverage,
+        w_base_synced_cov=args.w_base_synced_cov,
         w_step_s=args.w_step_s,
         w_complete_bonus=args.w_complete_bonus,
         conservatism=args.conservatism,
@@ -564,6 +571,10 @@ def train(args: argparse.Namespace) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
+
+    best_path = ckpt_dir / f"{args.run_name}.pt"
+    best_critic_path = ckpt_dir / f"{args.run_name}_critic.pt"
+    last_path = ckpt_dir / f"{args.run_name}_last.pt"
 
     best_score = -1e9
     history: list[dict[str, Any]] = []
@@ -580,7 +591,7 @@ def train(args: argparse.Namespace) -> None:
             critic_cpu_sd = {k: v.detach().cpu() for k, v in critic.state_dict().items()}
 
             tasks: list[dict[str, Any]] = []
-            for ep_i in range(args.episodes_per_iter):
+            for _ in range(args.episodes_per_iter):
                 n_rob = int(rng.choice(args.robot_counts))
                 tasks.append(
                     {
@@ -592,6 +603,7 @@ def train(args: argparse.Namespace) -> None:
                         "horizon_s": args.horizon_s,
                         "map_share": not args.no_map_share,
                         "use_peer_intent": not args.no_peer_intent,
+                        "enable_relays": not args.no_relays,
                         "hidden_dim": args.hidden_dim,
                         "num_substeps": args.num_substeps,
                         "actor_state": actor_cpu_sd,
@@ -626,23 +638,31 @@ def train(args: argparse.Namespace) -> None:
 
             mean_ret = float(np.mean([m["episode_return"] for m in metrics_list]))
             mean_cov = float(np.mean([m["team_coverage"] for m in metrics_list]))
+            mean_bcov = float(np.mean([m["base_synced_coverage"] for m in metrics_list]))
             mean_t80 = float(np.mean([m["t80_s"] for m in metrics_list]))
             mean_red = float(np.mean([m["redundant_scan_ratio"] for m in metrics_list]))
             mean_fr = float(np.mean([m["mean_firing_rate"] for m in metrics_list]))
             mean_rej = float(np.mean([m["retreat_rejoin_count"] for m in metrics_list]))
             mean_ov = float(np.mean([m["trajectory_overlap"] for m in metrics_list]))
             mean_conf = float(np.mean([m["frontier_conflict_rate"] for m in metrics_list]))
+            mean_hops = float(np.mean([m["max_hops_observed"] for m in metrics_list]))
+            mean_rel = float(np.mean([m["mean_active_relays"] for m in metrics_list]))
+            mean_msg = float(np.mean([m["total_messages_relayed"] for m in metrics_list]))
 
             rec = {
                 "iteration": it,
                 "mean_return": mean_ret,
                 "mean_coverage": mean_cov,
+                "mean_base_synced_cov": mean_bcov,
                 "mean_t80_s": mean_t80,
                 "mean_redundant_scan": mean_red,
                 "mean_overlap": mean_ov,
                 "mean_conflict_rate": mean_conf,
                 "mean_firing_rate": mean_fr,
                 "mean_rejoins": mean_rej,
+                "mean_max_hops": mean_hops,
+                "mean_active_relays": mean_rel,
+                "mean_msgs_relayed": mean_msg,
                 "rollout_s": roll_s,
                 "ppo_gpu_s": ppo_s,
                 "total_steps": total_steps,
@@ -650,40 +670,39 @@ def train(args: argparse.Namespace) -> None:
             }
             history.append(rec)
 
-            # Save best checkpoint by return (ties broken by coverage)
-            score = mean_ret
-            if score > best_score:
-                best_score = score
-                torch.save(actor.state_dict(), ckpt_dir / "explore_snn_ppo.pt")
-                torch.save(critic.state_dict(), ckpt_dir / "explore_critic_ppo.pt")
+            if mean_ret > best_score:
+                best_score = mean_ret
+                torch.save(actor.state_dict(), best_path)
+                torch.save(critic.state_dict(), best_critic_path)
 
             if it == 1 or it % args.log_every == 0 or it == args.iterations:
                 elapsed = time.perf_counter() - t_train_start
                 print(
                     f"[Iter {it:03d}/{args.iterations}] "
-                    f"ret={mean_ret:6.2f} cov={mean_cov*100:5.1f}% t80={mean_t80:4.1f}s "
-                    f"ov={mean_ov:.2f} conf={mean_conf:.2f} rej={mean_rej:.1f} "
-                    f"fr={mean_fr:.3f} ent={ppo_stats['entropy']:.3f} kl={ppo_stats['approx_kl']:.4f} "
-                    f"roll={roll_s:.2f}s gpu_ppo={ppo_s:.2f}s ({time.perf_counter()-t_it0:.2f}s/it, total {elapsed:.0f}s)"
+                    f"ret={mean_ret:6.2f} cov={mean_cov*100:5.1f}% bcov={mean_bcov*100:5.1f}% "
+                    f"t80={mean_t80:5.1f}s hops={mean_hops:.1f} rel={mean_rel:.2f} msg={mean_msg:4.0f} "
+                    f"ov={mean_ov:.2f} fr={mean_fr:.3f} kl={ppo_stats['approx_kl']:.4f} "
+                    f"roll={roll_s:.2f}s gpu={ppo_s:.2f}s ({time.perf_counter()-t_it0:.2f}s/it, {elapsed:.0f}s)"
                 )
 
-    torch.save(actor.state_dict(), ckpt_dir / "explore_snn_ppo_last.pt")
-    with (results_dir / "training_history.json").open("w", encoding="utf-8") as f:
+    torch.save(actor.state_dict(), last_path)
+    with (results_dir / "training_history_v02.json").open("w", encoding="utf-8") as f:
         json.dump(history, f, indent=2)
-    _save_training_curves(history, results_dir / "training_curves.png")
-    print(f"Done. Saved best checkpoint to {ckpt_dir / 'explore_snn_ppo.pt'} and plots to {results_dir}")
+    _save_training_curves(history, results_dir / "training_curves_v02.png")
+    print(f"Done. Saved best checkpoint to {best_path} and plots to {results_dir}")
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train NeuroMesh SNN with GPU CTDE PPO.")
-    p.add_argument("--iterations", type=int, default=40)
-    p.add_argument("--episodes-per-iter", type=int, default=16)
+    p = argparse.ArgumentParser(description="Train NeuroMesh v0.2 SNN with GPU CTDE PPO.")
+    p.add_argument("--run-name", type=str, default="explore_snn_v02_ppo")
+    p.add_argument("--iterations", type=int, default=60)
+    p.add_argument("--episodes-per-iter", type=int, default=20)
     p.add_argument("--workers", type=int, default=0, help="0 = cpu_count - 2")
-    p.add_argument("--robot-counts", type=int, nargs="+", default=[2, 3, 4, 6, 8, 12])
-    p.add_argument("--width-m", type=float, default=48.0)
-    p.add_argument("--height-m", type=float, default=36.0)
-    p.add_argument("--r-comm-m", type=float, default=16.0)
-    p.add_argument("--horizon-s", type=float, default=72.0)
+    p.add_argument("--robot-counts", type=int, nargs="+", default=[3, 4, 6, 8, 12, 16])
+    p.add_argument("--width-m", type=float, default=84.0)
+    p.add_argument("--height-m", type=float, default=60.0)
+    p.add_argument("--r-comm-m", type=float, default=18.0)
+    p.add_argument("--horizon-s", type=float, default=115.0)
     p.add_argument("--hidden-dim", type=int, default=64)
     p.add_argument("--num-substeps", type=int, default=4)
     p.add_argument("--ppo-epochs", type=int, default=4)
@@ -691,17 +710,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-actor", type=float, default=8e-4)
     p.add_argument("--lr-critic", type=float, default=1.5e-3)
     p.add_argument("--entropy-coef", type=float, default=0.02)
-    p.add_argument("--w-coverage", type=float, default=100.0)
-    p.add_argument("--w-step-s", type=float, default=0.12)
+    p.add_argument("--w-coverage", type=float, default=70.0)
+    p.add_argument("--w-base-synced-cov", type=float, default=40.0)
+    p.add_argument("--w-step-s", type=float, default=0.08)
     p.add_argument("--w-complete-bonus", type=float, default=15.0)
     p.add_argument("--conservatism", type=float, default=0.0, help="Hook dial [0,1]; 0=courageous")
     p.add_argument("--no-map-share", action="store_true")
     p.add_argument("--no-peer-intent", action="store_true")
+    p.add_argument("--no-relays", action="store_true")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--log-every", type=int, default=1)
+    p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
-    p.add_argument("--results-dir", type=str, default="results/explore")
+    p.add_argument("--results-dir", type=str, default="results/explore_v02")
     return p.parse_args()
 
 

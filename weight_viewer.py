@@ -74,6 +74,8 @@ def plot_embedding_and_raster(
     root = Path(__file__).resolve().parent
     if map_spec == "procedural":
         sim = ExploreSimBackend.from_procedural(num_robots=num_robots, seed=seed)
+    elif map_spec == "caverns":
+        sim = ExploreSimBackend.from_procedural(num_robots=num_robots, seed=seed, kind="caverns")
     elif map_spec == "momaia_tunnel":
         sim = ExploreSimBackend.from_yaml(
             root / "configs" / "momaia_tunnel.yaml", num_robots=num_robots, seed=seed
@@ -207,6 +209,8 @@ def plot_3d_forward_pass(
     root = Path(__file__).resolve().parent
     if map_spec == "procedural":
         sim = ExploreSimBackend.from_procedural(num_robots=num_robots, seed=seed)
+    elif map_spec == "caverns":
+        sim = ExploreSimBackend.from_procedural(num_robots=num_robots, seed=seed, kind="caverns")
     elif map_spec == "momaia_tunnel":
         sim = ExploreSimBackend.from_yaml(
             root / "configs" / "momaia_tunnel.yaml", num_robots=num_robots, seed=seed
@@ -300,7 +304,7 @@ def plot_3d_forward_pass(
         return xs, ys, zs
 
     layers = [
-        ("input\n(10)", _norm(x_t[r_i].numpy())),
+        (f"input\n({snn.node_dim})", _norm(x_t[r_i].numpy())),
         ("enc.0\n(64)", _norm(enc0_out[r_i].numpy())),
         ("enc.2\n(64)", _norm(x_enc[r_i].numpy())),
         ("gine1\n(64 spk)", fr1[r_i].numpy()),
@@ -386,15 +390,15 @@ def main() -> None:
     p.add_argument(
         "checkpoint",
         nargs="?",
-        default="checkpoints/explore_snn_ppo.pt",
-        help="Path to checkpoint file (default: checkpoints/explore_snn_ppo.pt)",
+        default="checkpoints/explore_snn_v02_ppo.pt",
+        help="Path to checkpoint file (default: checkpoints/explore_snn_v02_ppo.pt)",
     )
     p.add_argument("--filter", dest="name_filter", default=None, help="Only show layers matching substring")
     p.add_argument("--show-values", action="store_true", help="Print full tensor values")
     p.add_argument("--raster", action="store_true", help="Generate 2D PCA embedding & firing-rate raster plot")
     p.add_argument("--3d", dest="plot_3d", action="store_true", help="Generate 3D layered forward-pass visualization")
     p.add_argument("--robot-idx", type=int, default=0, help="Robot index to trace in --3d mode")
-    p.add_argument("--map", dest="map_spec", default="branching_mine", choices=["procedural", "momaia_tunnel", "branching_mine"])
+    p.add_argument("--map", dest="map_spec", default="caverns", choices=["procedural", "caverns", "momaia_tunnel", "branching_mine"])
     p.add_argument("--num-robots", type=int, default=6)
     p.add_argument("--seed", type=int, default=5000)
     p.add_argument("--out", default="results/explore/embedding_raster.png")

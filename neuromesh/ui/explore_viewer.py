@@ -1,4 +1,4 @@
-"""Lightweight live PyQt5 viewer for inspecting emergent cooperative exploration."""
+"""v0.2 Live PyQt5 viewer for multi-hop relay chains, bigger regular & organic maps, and emergent SNN cooperation."""
 
 from __future__ import annotations
 
@@ -24,9 +24,14 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from neuromesh.core.mesh_plasticity import BASE_ANCHOR_ID
 from neuromesh.core.snn_cell import MAX_FRONTIERS, NeuroMeshSNNCell, build_local_graph_np
 from neuromesh.core.types import RobotMode
-from neuromesh.sim.baselines import GreedyNearestFrontierPolicy, RandomFrontierPolicy
+from neuromesh.sim.baselines import (
+    GreedyNearestFrontierPolicy,
+    GreedyWithRelayPolicy,
+    RandomFrontierPolicy,
+)
 from neuromesh.sim.sim_backend import ExploreSimBackend
 from neuromesh.ui.theme import DARK_STYLESHEET
 
@@ -35,18 +40,37 @@ PALETTE = [
     "#2ecc71", "#3498db", "#e67e22", "#9b59b6", "#1abc9c",
     "#f1c40f", "#e74c3c", "#00d2ff", "#ff6b81", "#7bed9f",
 ]
+HOP_COLORS = {
+    0: "#7f8c8d",
+    1: "#00d2ff",
+    2: "#2ecc71",
+    3: "#a55eea",
+    4: "#ff6b81",
+}
+MAP_CHOICES = [
+    "Auto Mix (Big)",
+    "Rooms (Big)",
+    "Corridors (Big)",
+    "Pillars (Big)",
+    "Cross Wings",
+    "L-Shape",
+    "Caverns (Organic)",
+    "Organic Blobs",
+    "Momaia Tunnel",
+    "Branching Mine",
+]
 
 
 class ExploreCanvas(QWidget):
-    """2D canvas rendering walls, union/selected belief map, frontiers, RF edges, and trails."""
+    """2D canvas rendering walls, belief map, hop-colored multi-hop links, relays, and trails."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.sim: ExploreSimBackend | None = None
         self.selected_robot_id: str | None = None
         self.on_select_robot = None
-        self.setMinimumSize(780, 480)
-        self._last_transform = (1.0, 0.0, 0.0)  # scale, ox, oy
+        self.setMinimumSize(840, 540)
+        self._last_transform = (1.0, 0.0, 0.0)
 
     def _to_screen(self, x: float, y: float) -> QPointF:
         assert self.sim is not None
@@ -62,7 +86,7 @@ class ExploreCanvas(QWidget):
         wx = (event.x() - ox) / max(scale, 1e-6)
         wy = self.sim.tunnel_map.height_m - (event.y() - oy) / max(scale, 1e-6)
         best_id = None
-        best_d = 3.0
+        best_d = 4.0
         for rid, r in self.sim.robots.items():
             d = float(np.hypot(r.x - wx, r.y - wy))
             if d < best_d:
@@ -91,102 +115,129 @@ class ExploreCanvas(QWidget):
         oy = (self.height() - tmap.height_m * scale) * 0.5
         self._last_transform = (scale, ox, oy)
 
-        # Render occupancy + explored belief as a fast RGBA image
         h, w = tmap.height_cells, tmap.width_cells
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
-        rgba[:, :] = (24, 30, 38, 255)  # unknown dark slate
+        rgba[:, :] = (22, 27, 34, 255)
 
         belief = (
             sim.controllers[self.selected_robot_id].belief_map.grid
             if self.selected_robot_id in sim.controllers
             else sim.union_explored
         )
-        rgba[belief == 0] = (46, 84, 72, 255)       # explored free (muted teal-green)
-        rgba[tmap.occupancy == 1] = (72, 82, 94, 255)  # ground-truth walls faint
-        rgba[belief == 1] = (145, 160, 178, 255)    # discovered walls bright
+        rgba[belief == 0] = (38, 70, 62, 255)
+        if self.selected_robot_id is None:
+            # Tint cells synced all the way back to BASE_N0 slightly brighter teal!
+            synced = (sim.base_synced_grid == 0) & (belief == 0)
+            rgba[synced] = (46, 98, 86, 255)
+        rgba[tmap.occupancy == 1] = (66, 76, 88, 255)
+        rgba[belief == 1] = (145, 160, 178, 255)
 
         rgba_flip = np.ascontiguousarray(rgba[::-1, :, :])
         qimg = QImage(rgba_flip.data, w, h, w * 4, QImage.Format_RGBA8888)
-        target_rect = QRectF(ox, oy, tmap.width_m * scale, tmap.height_m * scale)
-        p.drawImage(target_rect, qimg)
+        p.drawImage(QRectF(ox, oy, tmap.width_m * scale, tmap.height_m * scale), qimg)
 
-        # Active 1-hop RF mesh edges
-        p.setPen(QPen(QColor(0, 210, 255, 140), 1.4, Qt.SolidLine))
+        # Faint R_comm ring around BASE_N0
+        bp = self._to_screen(*tmap.portal_xy)
+        rc_px = sim.r_comm_m * scale
+        p.setPen(QPen(QColor(241, 196, 15, 70), 1.2, Qt.DashLine))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(bp, rc_px, rc_px)
+
+        # Multi-hop RF edges color-coded by hop rank
+        px, py = tmap.portal_xy
         for edge in sim.mesh.edges.values():
-            ra = sim.robots[edge.src_id]
-            rb = sim.robots[edge.dst_id]
-            p.drawLine(self._to_screen(ra.x, ra.y), self._to_screen(rb.x, rb.y))
+            ax_xy = (px, py) if edge.src_id == BASE_ANCHOR_ID else (sim.robots[edge.src_id].x, sim.robots[edge.src_id].y)
+            bx_xy = (px, py) if edge.dst_id == BASE_ANCHOR_ID else (sim.robots[edge.dst_id].x, sim.robots[edge.dst_id].y)
+            col = QColor(HOP_COLORS.get(min(4, edge.hop_rank), "#ff6b81"))
+            col.setAlpha(185)
+            p.setPen(QPen(col, 1.9, Qt.SolidLine))
+            p.drawLine(self._to_screen(*ax_xy), self._to_screen(*bx_xy))
 
         # Trails & goal lines
         for idx, (rid, r) in enumerate(sim.robots.items()):
             col = QColor(PALETTE[idx % len(PALETTE)])
             if len(r.trail) >= 2:
-                col_t = QColor(col)
-                col_t.setAlpha(170)
-                p.setPen(QPen(col_t, 1.8))
-                poly = QPolygonF([self._to_screen(tx, ty) for tx, ty in r.trail])
-                p.drawPolyline(poly)
+                ct = QColor(col)
+                ct.setAlpha(155)
+                p.setPen(QPen(ct, 1.6))
+                p.drawPolyline(QPolygonF([self._to_screen(tx, ty) for tx, ty in r.trail]))
             if r.goal_xy is not None and r.mode != RobotMode.RETURNED:
-                col_g = QColor(col)
-                col_g.setAlpha(110)
-                p.setPen(QPen(col_g, 1.1, Qt.DashLine))
-                p.drawLine(self._to_screen(r.x, r.y), self._to_screen(r.goal_xy[0], r.goal_xy[1]))
+                cg = QColor(col)
+                cg.setAlpha(105)
+                p.setPen(QPen(cg, 1.0, Qt.DashLine))
+                p.drawLine(self._to_screen(r.x, r.y), self._to_screen(*r.goal_xy))
 
-        # Frontier candidates (orange diamonds)
+        # Candidate frontiers (orange diamonds) & relay bridge candidates (cyan triangles)
         f_items = (
             [(self.selected_robot_id, sim.frontiers_by_robot.get(self.selected_robot_id, []))]
             if self.selected_robot_id in sim.frontiers_by_robot
             else list(sim.frontiers_by_robot.items())
         )
-        p.setPen(QPen(QColor("#f39c12"), 1.0))
-        p.setBrush(QBrush(QColor(243, 156, 18, 180)))
         for _, cands in f_items:
             for c in cands:
                 pt = self._to_screen(c.x, c.y)
-                d = 4.2
-                diamond = QPolygonF(
-                    [
+                d = 4.5
+                if c.is_relay:
+                    p.setPen(QPen(QColor("#00d2ff"), 1.0))
+                    p.setBrush(QBrush(QColor(0, 210, 255, 160)))
+                    tri = QPolygonF([
+                        QPointF(pt.x(), pt.y() - d),
+                        QPointF(pt.x() + d, pt.y() + d * 0.7),
+                        QPointF(pt.x() - d, pt.y() + d * 0.7),
+                    ])
+                    p.drawPolygon(tri)
+                else:
+                    p.setPen(QPen(QColor("#f39c12"), 0.9))
+                    p.setBrush(QBrush(QColor(243, 156, 18, 175)))
+                    dia = QPolygonF([
                         QPointF(pt.x(), pt.y() - d),
                         QPointF(pt.x() + d, pt.y()),
                         QPointF(pt.x(), pt.y() + d),
                         QPointF(pt.x() - d, pt.y()),
-                    ]
-                )
-                p.drawPolygon(diamond)
+                    ])
+                    p.drawPolygon(dia)
 
-        # Start / Base marker (yellow star/square)
-        bp = self._to_screen(*tmap.portal_xy)
-        p.setPen(QPen(QColor("#111"), 1.2))
+        # Base Anchor N0
+        p.setPen(QPen(QColor("#111"), 1.3))
         p.setBrush(QBrush(QColor("#f1c40f")))
-        p.drawRect(QRectF(bp.x() - 6, bp.y() - 6, 12, 12))
+        p.drawRect(QRectF(bp.x() - 7, bp.y() - 7, 14, 14))
+        p.setPen(QColor("#f1c40f"))
+        p.drawText(QPointF(bp.x() - 10, bp.y() - 10), "N0")
 
-        # Robots
+        # Robots (with relay halo & hop tag)
         for idx, (rid, r) in enumerate(sim.robots.items()):
             col = QColor(PALETTE[idx % len(PALETTE)])
             pt = self._to_screen(r.x, r.y)
-            rad = 7.5 if rid == self.selected_robot_id else 5.8
+            rad = 7.6 if rid == self.selected_robot_id else 5.8
+            if r.is_relay:
+                p.setPen(QPen(QColor("#00d2ff"), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(pt, rad + 4.0, rad + 4.0)
+            if r.is_bridge_node:
+                p.setPen(QPen(QColor("#f1c40f"), 1.5, Qt.DotLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(pt, rad + 7.0, rad + 7.0)
             pen_col = QColor("#ffffff") if rid == self.selected_robot_id else QColor("#0d1117")
             pen_w = 2.4 if rid == self.selected_robot_id else 1.2
             if r.mode == RobotMode.REPORTING:
                 pen_col = QColor("#f1c40f")
                 pen_w = 2.0
             elif r.mode == RobotMode.RETURNED:
-                col.setAlpha(130)
+                col.setAlpha(125)
             p.setPen(QPen(pen_col, pen_w))
             p.setBrush(QBrush(col))
             p.drawEllipse(pt, rad, rad)
             p.setPen(QColor("#e6edf3"))
-            tag = "H" if r.is_returned else ("R" if r.is_reporting else "")
-            p.drawText(QPointF(pt.x() + 7, pt.y() - 6), f"{rid}{tag}")
+            tag = "H" if r.is_returned else ("R" if r.is_reporting else ("L" if r.is_relay else ""))
+            hop_s = f"h{r.hop_to_base}" if r.hop_to_base < 999 else "∅"
+            p.drawText(QPointF(pt.x() + 7, pt.y() - 6), f"{rid}{tag} {hop_s}")
 
 
 class SparklineWidget(QWidget):
-    """Tiny oscilloscope sparkline showing mean SNN firing rate over time."""
-
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.samples: list[float] = []
-        self.setMinimumHeight(80)
+        self.setMinimumHeight(76)
 
     def push(self, value: float) -> None:
         self.samples.append(float(value))
@@ -205,9 +256,9 @@ class SparklineWidget(QWidget):
         p.drawText(8, 16, "Mean SNN Firing Rate (0..1)")
         if len(self.samples) < 2:
             return
-        w, h = self.width() - 16, self.height() - 28
+        w, h = self.width() - 16, self.height() - 26
         pts = [
-            QPointF(8 + i * (w / max(1, len(self.samples) - 1)), 22 + (1.0 - min(1.0, v)) * h)
+            QPointF(8 + i * (w / max(1, len(self.samples) - 1)), 21 + (1.0 - min(1.0, v)) * h)
             for i, v in enumerate(self.samples)
         ]
         p.setPen(QPen(QColor("#9b59b6"), 1.8))
@@ -215,28 +266,29 @@ class SparklineWidget(QWidget):
 
 
 class ExploreViewer(QMainWindow):
-    """Interactive PyQt5 dashboard for the simplified cooperative exploration simulation."""
-
     def __init__(
         self,
-        checkpoint_path: str | Path = "checkpoints/explore_snn_ppo.pt",
-        num_robots: int = 6,
-        seed: int = 5000,
+        checkpoint_path: str | Path = "checkpoints/explore_snn_v02_ppo.pt",
+        num_robots: int = 8,
+        seed: int = 6000,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("NeuroMesh — Emergent Cooperative Exploration Viewer")
-        self.resize(1240, 740)
+        self.setWindowTitle("NeuroMesh v0.2 — Multi-Hop Relay & Cooperative Exploration")
+        self.resize(1320, 780)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.ckpt_path = Path(checkpoint_path)
         self.snn = NeuroMeshSNNCell()
         self.ckpt_loaded = False
         if self.ckpt_path.exists():
-            self.snn.load_state_dict(torch.load(self.ckpt_path, map_location="cpu", weights_only=True))
-            self.ckpt_loaded = True
+            sd = torch.load(self.ckpt_path, map_location="cpu", weights_only=True)
+            if sd["encoder.0.weight"].shape[1] == self.snn.node_dim:
+                self.snn.load_state_dict(sd)
+                self.ckpt_loaded = True
         self.snn.eval()
 
         self.greedy = GreedyNearestFrontierPolicy()
+        self.greedy_rel = GreedyWithRelayPolicy()
         self.rand_pol = RandomFrontierPolicy(seed=seed)
         self.u1 = torch.empty((0, self.snn.hidden_dim))
         self.u2 = torch.empty((0, self.snn.hidden_dim))
@@ -259,22 +311,24 @@ class ExploreViewer(QMainWindow):
         layout = QHBoxLayout(central)
 
         side = QWidget()
-        side.setFixedWidth(290)
+        side.setFixedWidth(305)
         sl = QVBoxLayout(side)
 
-        ctrl_box = QGroupBox("Simulation Controls")
+        ctrl_box = QGroupBox("Simulation Controls (v0.2)")
         cl = QVBoxLayout(ctrl_box)
         self.cmb_map = QComboBox()
-        self.cmb_map.addItems(["Procedural", "Momaia Tunnel", "Branching Mine"])
+        self.cmb_map.addItems(MAP_CHOICES)
         self.cmb_policy = QComboBox()
-        self.cmb_policy.addItems(["SNN (PPO)", "Greedy Nearest", "Random Frontier"])
+        self.cmb_policy.addItems(["SNN v0.2 (PPO)", "Greedy + Relay", "Greedy Nearest", "Random Frontier"])
         self.spn_n = QSpinBox()
-        self.spn_n.setRange(1, 20)
+        self.spn_n.setRange(1, 24)
         self.spn_n.setValue(num_robots)
-        self.chk_map_share = QCheckBox("Map Share (1-hop)")
+        self.chk_map_share = QCheckBox("Multi-Hop Map Share")
         self.chk_map_share.setChecked(True)
         self.chk_peer_intent = QCheckBox("Peer Goal Intent")
         self.chk_peer_intent.setChecked(True)
+        self.chk_relays = QCheckBox("Enable Relay Candidates")
+        self.chk_relays.setChecked(True)
         self.btn_pause = QPushButton("Pause")
         self.btn_reset = QPushButton("Reset / New Seed")
         self.btn_pause.clicked.connect(self._toggle_pause)
@@ -291,25 +345,25 @@ class ExploreViewer(QMainWindow):
             cl.addLayout(row)
         cl.addWidget(self.chk_map_share)
         cl.addWidget(self.chk_peer_intent)
+        cl.addWidget(self.chk_relays)
         cl.addWidget(self.btn_pause)
         cl.addWidget(self.btn_reset)
         sl.addWidget(ctrl_box)
 
-        kpi_box = QGroupBox("Emergence & KPIs")
+        kpi_box = QGroupBox("Multi-Hop & Emergence KPIs")
         kl = QVBoxLayout(kpi_box)
-        self.lbl_cov = QLabel("Coverage: 0.0%")
-        self.lbl_modes = QLabel("Exp: 0 | Rep: 0 | Home: 0")
+        self.lbl_cov = QLabel("Coverage: 0.0% | Base-Synced: 0.0%")
+        self.lbl_modes = QLabel("Exp: 0 | Rel: 0 | Rep: 0 | Home: 0")
+        self.lbl_hops = QLabel("Max Hops: 0 | Msgs Relayed: 0")
+        self.lbl_comps = QLabel("Components: 1 | Bridges: 0")
         self.lbl_rejoin = QLabel("Retreat→Rejoin: 0")
         self.lbl_ov = QLabel("Overlap: 0.00 | Conflict: 0.00")
-        self.lbl_disp = QLabel("Dispersion: 0.0 m | Links: 0")
         self.lbl_time = QLabel("Time: 0.0 s")
-        self.lbl_ckpt = QLabel(
-            f"SNN ckpt: {'LOADED' if self.ckpt_loaded else 'untrained init'}"
-        )
+        self.lbl_ckpt = QLabel(f"SNN v0.2 ckpt: {'LOADED' if self.ckpt_loaded else 'untrained init'}")
         self.lbl_sel = QLabel("Selected: Union View (click robot)")
         for l in (
-            self.lbl_cov, self.lbl_modes, self.lbl_rejoin, self.lbl_ov,
-            self.lbl_disp, self.lbl_time, self.lbl_ckpt, self.lbl_sel,
+            self.lbl_cov, self.lbl_modes, self.lbl_hops, self.lbl_comps,
+            self.lbl_rejoin, self.lbl_ov, self.lbl_time, self.lbl_ckpt, self.lbl_sel,
         ):
             kl.addWidget(l)
         sl.addWidget(kpi_box)
@@ -342,19 +396,32 @@ class ExploreViewer(QMainWindow):
         n = int(self.spn_n.value())
         ms = self.chk_map_share.isChecked()
         pi = self.chk_peer_intent.isChecked()
+        er = self.chk_relays.isChecked()
+        kind_map = {
+            "Auto Mix (Big)": None,
+            "Rooms (Big)": "rooms",
+            "Corridors (Big)": "corridors",
+            "Pillars (Big)": "pillars",
+            "Cross Wings": "cross_wings",
+            "L-Shape": "l_shape",
+            "Caverns (Organic)": "caverns",
+            "Organic Blobs": "organic_blobs",
+        }
         if m_choice == "Momaia Tunnel":
             self.sim = ExploreSimBackend.from_yaml(
                 ROOT / "configs" / "momaia_tunnel.yaml", num_robots=n, seed=self.seed,
-                map_share=ms, use_peer_intent=pi,
+                map_share=ms, use_peer_intent=pi, enable_relays=er,
             )
         elif m_choice == "Branching Mine":
             self.sim = ExploreSimBackend.from_yaml(
                 ROOT / "configs" / "branching_mine.yaml", num_robots=n, seed=self.seed,
-                map_share=ms, use_peer_intent=pi,
+                map_share=ms, use_peer_intent=pi, enable_relays=er,
             )
         else:
             self.sim = ExploreSimBackend.from_procedural(
-                num_robots=n, seed=self.seed, map_share=ms, use_peer_intent=pi,
+                num_robots=n, seed=self.seed, kind=kind_map[m_choice],
+                width_m=84.0, height_m=60.0, r_comm_m=18.0,
+                map_share=ms, use_peer_intent=pi, enable_relays=er,
             )
         self.u1, self.u2 = self.snn.init_membranes(n)
         self.rand_pol = RandomFrontierPolicy(seed=self.seed)
@@ -370,10 +437,11 @@ class ExploreViewer(QMainWindow):
             return
         sim.map_share = self.chk_map_share.isChecked()
         sim.use_peer_intent = self.chk_peer_intent.isChecked()
+        sim.enable_relays = self.chk_relays.isChecked()
         pol = self.cmb_policy.currentText()
         dt_dec = sim.decision_interval_s
 
-        if pol == "SNN (PPO)":
+        if pol == "SNN v0.2 (PPO)":
             node_ids, x_np, ei_np, ea_np, ff_np, fm_np = build_local_graph_np(
                 sim.robots, sim.mesh, sim.frontiers_by_robot, sim.arena_scale_m,
                 sim.r_comm_m, sim.max_speed_mps, MAX_FRONTIERS, sim.use_peer_intent,
@@ -393,6 +461,9 @@ class ExploreViewer(QMainWindow):
                 for i, rid in enumerate(node_ids)
                 if fm_np[i].any() and sim.robots[rid].mode != RobotMode.RETURNED
             }
+        elif pol == "Greedy + Relay":
+            actions = self.greedy_rel.select_actions(sim.frontiers_by_robot)
+            self.mean_fr = 0.0
         elif pol == "Greedy Nearest":
             actions = self.greedy.select_actions(sim.frontiers_by_robot)
             self.mean_fr = 0.0
@@ -415,25 +486,31 @@ class ExploreViewer(QMainWindow):
             return
         m = sim.summary_metrics(self.mean_fr)
         n_exp = sum(1 for r in sim.robots.values() if r.is_exploring)
+        n_rel = sum(1 for r in sim.robots.values() if r.is_relay)
         n_rep = sum(1 for r in sim.robots.values() if r.is_reporting)
         n_hom = sum(1 for r in sim.robots.values() if r.is_returned)
-        self.lbl_cov.setText(f"Coverage: {m['team_coverage'] * 100:.1f}%")
-        self.lbl_modes.setText(f"Exp: {n_exp} | Rep: {n_rep} | Home: {n_hom}")
+        self.lbl_cov.setText(
+            f"Cov: {m['team_coverage'] * 100:.1f}% | Base-Synced: {m['base_synced_coverage'] * 100:.1f}%"
+        )
+        self.lbl_modes.setText(f"Exp: {n_exp} | Rel: {n_rel} | Rep: {n_rep} | Home: {n_hom}")
+        self.lbl_hops.setText(
+            f"Max Hops: {sim.mesh.max_hop_to_base} (peak {m['max_hops_observed']}) | Msgs: {m['total_messages_relayed']}"
+        )
+        self.lbl_comps.setText(
+            f"Components: {len(sim.mesh.components)} | Bridges: {len(sim.mesh.bridge_nodes)}"
+        )
         self.lbl_rejoin.setText(f"Retreat→Rejoin: {m['retreat_rejoin_count']}")
         self.lbl_ov.setText(
             f"Overlap: {m['trajectory_overlap']:.2f} | Conflict: {m['frontier_conflict_rate']:.2f}"
-        )
-        self.lbl_disp.setText(
-            f"Dispersion: {m['mean_pairwise_dist_m']:.1f} m | Links: {len(sim.mesh.edges)}"
         )
         self.lbl_time.setText(f"Time: {sim.time_s:.1f} / {sim.horizon_s:.0f} s")
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Live PyQt5 viewer for cooperative exploration.")
-    p.add_argument("--checkpoint", type=str, default="checkpoints/explore_snn_ppo.pt")
-    p.add_argument("--num-robots", type=int, default=6)
-    p.add_argument("--seed", type=int, default=5000)
+    p = argparse.ArgumentParser(description="Live PyQt5 viewer for v0.2 multi-hop exploration.")
+    p.add_argument("--checkpoint", type=str, default="checkpoints/explore_snn_v02_ppo.pt")
+    p.add_argument("--num-robots", type=int, default=8)
+    p.add_argument("--seed", type=int, default=6000)
     args = p.parse_args()
     app = QApplication(sys.argv)
     win = ExploreViewer(checkpoint_path=args.checkpoint, num_robots=args.num_robots, seed=args.seed)

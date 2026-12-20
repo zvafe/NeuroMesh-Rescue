@@ -94,6 +94,50 @@ class TunnelMap:
             cfg = yaml.safe_load(f)
         return cls.from_config(cfg)
 
+    @classmethod
+    def from_occupancy(
+        cls,
+        name: str,
+        occupancy: np.ndarray,
+        resolution_m: float,
+        portal_xy: tuple[float, float],
+        spawn_box: dict[str, float] | None = None,
+        inflate_m: float = 0.5,
+    ) -> TunnelMap:
+        """Build a TunnelMap directly from a binary 2D occupancy grid (1=wall, 0=free)."""
+        occ = (occupancy > 0).astype(np.uint8)
+        h, w = occ.shape
+        width_m = w * float(resolution_m)
+        height_m = h * float(resolution_m)
+        obj = cls.__new__(cls)
+        obj.name = name
+        obj.width_m = float(width_m)
+        obj.height_m = float(height_m)
+        obj.resolution_m = float(resolution_m)
+        obj.width_cells = int(w)
+        obj.height_cells = int(h)
+        obj.portal_xy = (float(portal_xy[0]), float(portal_xy[1]))
+        obj.walls = []
+        obj.cross_passages = []
+        obj.spawn_box = spawn_box or {
+            "x_min": max(1.0, obj.portal_xy[0] - 2.5),
+            "x_max": min(width_m - 1.0, obj.portal_xy[0] + 3.5),
+            "y_min": max(1.0, obj.portal_xy[1] - 3.5),
+            "y_max": min(height_m - 1.0, obj.portal_xy[1] + 3.5),
+        }
+        obj.occupancy = occ
+        inflate_cells = max(0, int(round(inflate_m / float(resolution_m))))
+        if inflate_cells > 0:
+            yy, xx = np.ogrid[-inflate_cells : inflate_cells + 1, -inflate_cells : inflate_cells + 1]
+            struct = (xx * xx + yy * yy) <= inflate_cells * inflate_cells
+            obj.inflated_occupancy = binary_dilation(occ > 0, structure=struct).astype(np.uint8)
+        else:
+            obj.inflated_occupancy = occ.copy()
+        obj.free_mask = occ == 0
+        obj.total_free_cells = int(obj.free_mask.sum())
+        obj._ray_cache = {}
+        return obj
+
     def world_to_grid(self, x: float, y: float) -> tuple[int, int]:
         gx = int(math.floor(x / self.resolution_m))
         gy = int(math.floor(y / self.resolution_m))

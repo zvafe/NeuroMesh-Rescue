@@ -1,4 +1,4 @@
-"""Core dataclasses and enums for decentralized cooperative exploration."""
+"""Core dataclasses and enums for v0.2 multi-hop relay & cooperative exploration."""
 
 from __future__ import annotations
 
@@ -9,16 +9,21 @@ import numpy as np
 
 
 class RobotMode(str, Enum):
-    """High-level decentralized exploration lifecycle state."""
+    """High-level decentralized exploration and relay lifecycle state."""
 
     EXPLORING = "EXPLORING"
+    RELAY = "RELAY"
     REPORTING = "REPORTING"
     RETURNED = "RETURNED"
 
 
 @dataclass(slots=True)
 class FrontierCandidate:
-    """A candidate frontier cluster extracted strictly from a robot's local belief map."""
+    """A candidate action extracted strictly from a robot's local belief map & mesh view.
+
+    Represents either an exploration frontier cluster (is_relay=False) or a dynamic
+    multi-hop relay-bridge waypoint (is_relay=True).
+    """
 
     x: float
     y: float
@@ -26,6 +31,8 @@ class FrontierCandidate:
     dist_m: float
     min_peer_goal_dist_m: float = 1e6
     min_peer_pos_dist_m: float = 1e6
+    is_relay: bool = False
+    relay_gain: float = 0.0
 
 
 @dataclass
@@ -49,6 +56,11 @@ class RobotState:
     local_frontier_count: int = 0
     local_coverage: float = 0.0
     cells_scanned_total: int = 0
+    hop_to_base: int = 999
+    is_bridge_node: bool = False
+    component_id: int = -1
+    messages_relayed: int = 0
+    relay_time_s: float = 0.0
     trail: list[tuple[float, float]] = field(default_factory=list)
 
     @property
@@ -60,6 +72,10 @@ class RobotState:
         return self.mode == RobotMode.EXPLORING
 
     @property
+    def is_relay(self) -> bool:
+        return self.mode == RobotMode.RELAY
+
+    @property
     def is_reporting(self) -> bool:
         return self.mode == RobotMode.REPORTING
 
@@ -67,10 +83,14 @@ class RobotState:
     def is_returned(self) -> bool:
         return self.mode == RobotMode.RETURNED
 
+    @property
+    def is_connected_to_base(self) -> bool:
+        return self.hop_to_base < 999
+
 
 @dataclass
 class OccupancyPatch:
-    """Sparse occupancy grid delta exchanged over 1-hop RF edges."""
+    """Sparse occupancy grid delta exchanged over multi-hop RF connected components."""
 
     robot_id: str
     resolution_m: float
@@ -86,13 +106,14 @@ class OccupancyPatch:
 
 @dataclass(slots=True)
 class SynapseEdge:
-    """Active 1-hop RF communication link between two robots."""
+    """Active 1-hop RF communication link between two nodes (robot or base anchor)."""
 
     src_id: str
     dst_id: str
     liveness: float = 1.0
     distance_m: float = 0.0
     last_active_t: float = 0.0
+    hop_rank: int = 1
 
 
 @dataclass(slots=True)
