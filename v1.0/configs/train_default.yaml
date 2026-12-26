@@ -1,0 +1,47 @@
+# NeuroMesh-Rescue Two-Stage CTDE Training Hyperparameters
+model:
+  node_dim: 12
+  edge_dim: 6
+  hidden_dim: 64
+  num_substeps: 4
+  beta: 0.85
+  threshold: 1.0
+  tau_m: 5.0
+  alpha_atan: 2.0
+  num_roles: 4   # 0=SCOUT, 1=RELAY, 2=MULE, 3=RETREAT
+
+bc:
+  num_demo_episodes: 30
+  episode_steps: 120
+  fleet_size_range: [10, 20]
+  chunk_len: 16
+  epochs: 25
+  lr: 5.0e-4
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  target_firing_rate: 0.15
+  lambda_homeo: 4.0
+  dagger_rounds: 2
+
+ppo:
+  eta_time_discount: 0.015
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  kl_target: 0.02
+  actor_lr: 1.0e-4
+  critic_lr: 3.0e-4
+  grad_clip: 0.5
+  epochs_per_iter: 4
+  reward:
+    w_exfil: 50.0
+    w_discovered: 10.0
+    w_portal_area: 0.2
+    w_proactive_handoff: 5.0
+    w_thermal_death: -30.0
+    w_partitioned_cas_s: -1.5
+    w_deadhead_m: -0.05
+
+seeds:
+  train: [1000, 1299]
+  val: [2000, 2009]
+  test: [9001, 9030]
