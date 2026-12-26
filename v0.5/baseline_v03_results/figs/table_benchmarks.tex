@@ -1,0 +1,23 @@
+\begin{table}[t]
+\centering
+\caption{NeuroMesh-Rescue Multi-Seed Benchmark Results (mean $\pm$ 95\% CI).}
+\label{tab:neuromesh_bench}
+\begin{tabular}{llcccc}
+\toprule
+Topology & Variant & Recall (\%) & Cov. (\%) & Deaths & Gini \\
+\midrule
+branching\_mine & Ablation\_DenseGNN & 71.4 $\pm$ 6.7 & 29.3 & 1.33 & 0.51 \\
+branching\_mine & Ablation\_FixedWeight & 71.4 $\pm$ 6.7 & 29.3 & 1.33 & 0.52 \\
+branching\_mine & Ablation\_NoRelayReuse & 71.7 $\pm$ 6.8 & 28.8 & 1.20 & 0.51 \\
+branching\_mine & Baseline\_AODV\_Greedy & 56.2 $\pm$ 5.9 & 49.5 & 3.97 & 0.44 \\
+branching\_mine & Baseline\_Global\_Oracle & 90.9 $\pm$ 4.5 & 77.9 & 3.37 & 0.00 \\
+branching\_mine & NeuroMesh\_Full & 71.4 $\pm$ 6.7 & 29.3 & 1.33 & 0.51 \\
+momaia\_tunnel & Ablation\_DenseGNN & 48.0 $\pm$ 8.4 & 34.2 & 1.47 & 0.40 \\
+momaia\_tunnel & Ablation\_FixedWeight & 47.7 $\pm$ 8.2 & 34.1 & 1.37 & 0.41 \\
+momaia\_tunnel & Ablation\_NoRelayReuse & 48.0 $\pm$ 8.4 & 34.1 & 1.47 & 0.41 \\
+momaia\_tunnel & Baseline\_AODV\_Greedy & 43.2 $\pm$ 6.7 & 41.9 & 5.93 & 0.44 \\
+momaia\_tunnel & Baseline\_Global\_Oracle & 68.5 $\pm$ 10.3 & 70.0 & 3.00 & 0.00 \\
+momaia\_tunnel & NeuroMesh\_Full & 48.0 $\pm$ 8.4 & 34.2 & 1.47 & 0.40 \\
+\bottomrule
+\end{tabular}
+\end{table}

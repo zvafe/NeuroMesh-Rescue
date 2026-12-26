@@ -1,0 +1,57 @@
+{
+  "map": "configs/momaia_tunnel.yaml",
+  "config": "configs/train_default.yaml",
+  "tag": null,
+  "seed": 42,
+  "device": "cpu",
+  "train_seeds": [
+    1000,
+    1029
+  ],
+  "dagger_mode": "independent_on_policy",
+  "dagger_seeds": [
+    [
+      1030,
+      1031,
+      1032
+    ],
+    [
+      1033,
+      1034,
+      1035
+    ]
+  ],
+  "dagger_episodes_per_round": 3,
+  "dagger_num_robots": 14,
+  "dagger_lr_factor": 0.5,
+  "bc_lr": 0.0005,
+  "dagger_lr": 0.00025,
+  "episode_steps": 120,
+  "epoch_dt_s": 0.5,
+  "episode_horizon_s": 60.0,
+  "num_base_episodes": 30,
+  "num_total_episodes": 36,
+  "bc_epochs": 25,
+  "dagger_rounds": 2,
+  "dagger_epochs_per_round": 6,
+  "total_epochs_each_model": 37,
+  "target_spike_rate": 0.15,
+  "train_drop_prob": 0.05,
+  "lambda_homeo": 4.0,
+  "snn_role_params": 24742,
+  "dense_params": 24742,
+  "gru_params": 24542,
+  "final_snn_acc": 0.9343363953120051,
+  "final_snn_fr_l1": 0.13026298535987735,
+  "final_snn_fr_l2": 0.1662971460674372,
+  "final_snn_fr_total": 0.14828006545495656,
+  "final_dense_acc": 0.9592747249257736,
+  "final_gru_acc": 0.938478871451467,
+  "collect_wall_s": 19.58028862499941,
+  "bc_wall_s": 336.4700617869994,
+  "snn_bc_wall_s": 185.20156343500003,
+  "dense_bc_wall_s": 96.69504709600005,
+  "gru_bc_wall_s": 54.5713675979996,
+  "dagger_wall_s": 223.4742401579997,
+  "wall_time_s": 579.5327015990006
+}

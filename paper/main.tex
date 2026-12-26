@@ -1,0 +1,134 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+\newcommand{\unverified}[1]{\textcolor{orange}{\textbf{[UNVERIFIED: #1]}}}
+
+\begin{document}
+
+\title{Fault-Tolerant Decentralized Task Allocation\\
+{\large via Thermal- and SoC-Gated Stigmergic Spiking Graph Networks for Post-Fire Tunnel Reconnaissance}}
+
+\author{\IEEEauthorblockN{[TODO: Author Name(s)]}
+\IEEEauthorblockA{Faculty of Automatic Control and Computers\\
+National University of Science and Technology POLITEHNICA Bucharest\\
+Bucharest, Romania\\
+[TODO: author@upb.ro]}}
+
+\maketitle
+
+\begin{abstract}
+Post-fire reconnaissance inside bored highway tunnels poses severe coupled challenges: external fire plumes rapidly degrade robot electronics, falling debris causes sudden silent failures or physical immobilization, and reinforced concrete walls collapse radio connectivity to short line-of-sight hops. This paper presents \textsc{NeuroMesh}, a decentralized multi-robot task-allocation and exfiltration architecture designed for confined-space emergency reconnaissance under a three-mode physical fault taxonomy (\texttt{DEAD}, \texttt{IMMOBILIZED\_RELAY}, and \texttt{THERMAL\_DISTRESS}). Each robot executes an identical, parameter-shared two-layer continuous-time leaky integrate-and-fire (CT-LIF) spiking graph cell over its instantaneous one-hop radio neighborhood, coupled with \emph{Continuous-Time Liveness Lease Attenuation} for watchdog neighbor eviction and \emph{Thermal- and SoC-Gated Stigmergic Link Plasticity} integrated analytically over irregular Semi-MDP intervals to steer multi-hop exfiltration away from overheated or depleted relays. Physically immobilized units mask locomotion outputs and release leased tasks while remaining active as static packet-forwarding repeaters. An optional operator at the portal command station (\texttt{Neuron~0}) injects \emph{Local-Gossip Supervisory Priority Biasing} without requiring global wireless coverage or overriding local thermal survival reflexes. Trained via a two-stage centralized-training, decentralized-execution (CTDE) pipeline (privileged-teacher behavior cloning with DAgger followed by Semi-MDP PPO), the system is specified for evaluation across 30 disjoint test seeds (\texttt{9001--9030}) on a scaled twin-bore tunnel modeled on Tunelul Momaia and a zero-shot branching underground mine, against equal-capacity \texttt{GRU-GINE}, stateless \texttt{Dense-GNN}, thermal- and SoC-aware \texttt{T-E-AntHocNet}, and ablation baselines, complemented by a 3-robot Khepera~IV physical proof of concept. \todo{Insert headline post-audit median exfiltrated casualty recall, thermal-burnout reduction, and statistical test results once \texttt{run\_benchmarks.py} completes.}
+\end{abstract}
+
+\begin{IEEEkeywords}
+Multi-robot task allocation, spiking graph neural networks, fault tolerance, subterranean robotics, stigmergic routing, emergency reconnaissance.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Post-fire reconnaissance in bored highway tunnels presents a tightly coupled cyber-physical failure regime. Consider a multi-vehicle passenger and electric-vehicle (EV) fire inside a twin-bore motorway tunnel modeled on \emph{Tunelul Momaia} on Romania's A1 Sibiu--Pite\c{s}ti corridor (1,350\,m twin bores opened December~3, 2026; vehicles over 7.5\,t and dangerous-goods transports are barred under current restrictions, motivating a passenger/EV fire scenario rather than a tanker fire)~\cite{xu2026tunnelfire,su2026dualtunnel}. \unverified{Verify exact bore names (\emph{Daniela}, \emph{Alina}) and transverse cross-passage count/widths against primary CNAIR documentation before camera-ready submission.} Following ignition, thick smoke, radiative heat plumes, and ceiling spalling degrade fixed monitoring infrastructure and prevent full-sized emergency apparatus from entering occluded bores. Expendable micro-UGVs deployed from the tunnel portal (\texttt{Neuron~0}) must therefore explore blocked sectors, detect casualties, and physically \emph{exfiltrate} those casualty reports back to the portal before units overheat, capsize on rubble, or suffer destructive debris impacts.
+
+Conventional centralized orchestrators fail in this setting because reinforced concrete dividers, curved bores, and damaged repeaters collapse wireless connectivity to short line-of-sight hops ($R_{\text{comm}}$). Under intermittent connectivity, a discovery stranded on an isolated or subsequently destroyed robot provides zero operational value to incident commanders. Consequently, the primary mission objective is not merely area coverage or local detection, but \emph{exfiltrated casualty recall} at \texttt{Neuron~0} within the mission horizon $T_{\max}$.
+
+Prior literature addresses fragments of this problem in isolation: decentralized graph neural network (GNN) task allocation assumes reliable message passing without thermal faults~\cite{peng2025graphloc,ratnabala2025magnnet,zhang2025stfrl}; spiking swarm controllers address low-level milling or independent per-robot bidding without inter-robot spiking relay routing~\cite{zhu2024snnswarm,jimenezromero2024emergent,thousif2026deals}; adaptive pheromone and thermal-aware routing protocols optimize packet forwarding without coupling link state into learned task-and-role arbitration~\cite{dicaro2005anthocnet,dholey2022acolbr,erfaniantaghvayi2026antbp,tang2005tara,bouldjadj2020httrp}; and subterranean challenge systems deploy dedicated beacon droppers or repurpose healthy robots as relays rather than automating post-fault reuse of immobilized explorers~\cite{tranzatto2022cerberus,hudson2022csiro,biggie2023marble,abuaisheh2022cara}. Rather than claiming biological plausibility for standard watchdog timers or pheromone-like link updates, this work frames \textsc{NeuroMesh} as a unified fault-tolerant systems architecture that couples learned decentralized task allocation, multi-hop exfiltration routing, and degraded-mode hardware reuse.
+
+Specifically, the contributions of this paper are threefold:
+\begin{enumerate}
+    \item \textbf{Unified Three-Mode Fault-Tolerant Architecture:} We integrate a parameter-shared two-layer CT-LIF spiking graph cell with a three-mode physical fault taxonomy (\texttt{DEAD}, \texttt{IMMOBILIZED\_RELAY}, and \texttt{THERMAL\_DISTRESS}), standard watchdog \emph{Continuous-Time Liveness Lease Attenuation}, and automated actuator-masked repurposing of immobilized explorers as static packet-forwarding repeaters alongside \emph{Local-Gossip Supervisory Priority Biasing} from \texttt{Neuron~0}.
+    \item \textbf{Exact Continuous-Time Stigmergic Link Plasticity:} We replace drift-prone Euler link updates with an exact analytical exponential integrator for \emph{Thermal- and SoC-Gated Stigmergic Link Plasticity}, gated exclusively on acknowledged downstream progress toward \texttt{Neuron~0}. This yields invariance to irregular Semi-MDP intervals while routing exfiltration traffic around overheated or depleted relays inside the learned task-arbitration graph.
+    \item \textbf{Rigorous Iso-Information Evaluation Protocol \& Physical PoC:} We define a 30-seed (\texttt{9001--9030}) evaluation protocol on the twin-bore Momaia Tunnel and an unseen branching underground mine under Bernoulli link drops, explicitly isolating spiking dynamics via an equal-capacity stateful \texttt{GRU-GINE} baseline and thermal-aware \texttt{T-E-AntHocNet}, reporting discrete dense bit-packed wire payloads alongside memory-aware analytical operation bounds~\cite{lemaire2022analytical,dampfhoffer2023snn,yan2026energy}, and scoping a 3-robot Khepera~IV ROS~2 Jazzy demonstrator to 2-hop virtual-RF relaying, lease pruning, and immobilized-as-relay forwarding.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:model} defines the system model and three-mode fault taxonomy. Section~\ref{sec:arch} details the \textsc{NeuroMesh} architecture and two-stage CTDE training pipeline. Section~\ref{sec:eval} presents the experimental protocol, benchmark results, efficiency analysis, and Khepera~IV proof of concept. Section~\ref{sec:limitations} discusses limitations and threats to validity, and Section~\ref{sec:conclusion} concludes the paper.
+
+% =========================================================================
+% Subsequent sections to be drafted in turn (keeping main.tex compilable)
+% =========================================================================
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Decentralized MRTA and Spiking/Recurrent Graph Neural Networks}
+Classical decentralized multi-robot task allocation (MRTA) relies on auction and consensus protocols such as the Consensus-Based Bundle Algorithm (CBBA)~\cite{choi2009cbba}, which guarantees conflict-free assignments over connected topologies but does not jointly reason about packet relaying, chassis overheating, or degraded-mode hardware reuse. Learning-based methods replace explicit auction rounds with parameter-shared graph neural networks (GNNs) operating over local robot-to-robot and robot-to-task graphs, including graph localization allocation~\cite{peng2025graphloc}, spatial-temporal fusing reinforcement learning (STFRL) for dynamic rescue~\cite{zhang2025stfrl}, and CTDE GNN-PPO frameworks such as MAGNNET~\cite{ratnabala2025magnnet}. In parallel, dynamic spiking GNNs such as Dy-SIGN~\cite{yin2024dysign} and 1-bit binarized graph encoders such as SpikeGCL~\cite{li2024spikegcl} demonstrate compact event-driven graph representations on static or representation-learning benchmarks, without addressing multi-robot control or physical fault taxonomies.
+
+Within robotics, spiking neural networks (SNNs) have been explored for single-robot multi-task switching~\cite{liu2021snn}, surrogate-gradient reinforcement learning~\cite{zanatta2024spikegym}, and emergent swarm foraging or milling~\cite{jimenezromero2024emergent,zhu2024snnswarm}. Most closely related by name to decentralized SNN task allocation is DeALS~\cite{thousif2026deals} (extending centralized C2ALS~\cite{thousif2026c2als}), which assigns perimeter-defense targets via SNNs. However, DeALS executes \emph{independent per-robot SNNs} with conflict resolution handled externally via minimum-cost bidding consensus; it performs no inter-robot spiking message passing, no multi-hop relay routing, no thermal or battery modeling, and no degraded-mode fault reuse. Conversely, recent stateful recurrent GNNs---such as the Graph~GRU Policy Network~\cite{chen2025graphgru} for multi-robot navigation and GRU-NPPO~\cite{lu2026grunppo} for decentralized multipath routing---demonstrate that continuous temporal memory alone can support decentralized coordination. Accordingly, isolating what binary CT-LIF spiking contributes beyond temporal recurrence requires an equal-capacity stateful \texttt{GRU-GINE} baseline rather than a stateless dense GNN alone.
+
+\subsection{Bio-Inspired and Thermal-Aware Multi-Hop Routing}
+Adaptive link reinforcement in dynamic ad-hoc networks has a long lineage in ant-colony optimization (ACO) and pheromone routing, anchored by AntHocNet~\cite{dicaro2005anthocnet}, AntOR~\cite{canas2017antor}, emergency load-balancing ACOLBR~\cite{dholey2022acolbr}, and Ant Backpressure Routing~\cite{erfaniantaghvayi2026antbp}. In parallel, thermal- and energy-aware routing in wireless body area networks (WBANs)---including TARA~\cite{tang2005tara} hotspot withdrawal and HTTRP~\cite{bouldjadj2020httrp} joint temperature--energy next-hop selection---diverts packets away from overheated or depleted nodes. Recent work also explores spiking metaheuristics for aerial packet routing (Eco-SNNRFD)~\cite{narasimhan2025ecosnnrfd}.
+
+We state plainly that \textsc{NeuroMesh}'s link-update rule is structurally analogous to continuous-time variable-evaporation pheromone routing and WBAN thermal--energy cost gating, rather than canonical pre--post correlational Hebbian or STDP plasticity. The architectural distinction lies in two points: first, WBAN protocols address internal RF/SAR self-heating on stationary implanted sensors, whereas \textsc{NeuroMesh} models \emph{external fire-plume chassis heating} on mobile UGVs; second, the adapted link weight $w_{ij}(t)$ directly conditions synaptic message-passing features inside the learned task-and-role arbitration graph, coupling multi-hop forwarding with proactive thermal rotation rather than acting solely as an isolated network layer.
+
+\subsection{Subterranean Relays, Fault Reuse, and Intermittent Supervision}
+Multi-robot subterranean reconnaissance systems fielded in the DARPA Subterranean Challenge established multi-hop relay deployment and delay-tolerant exfiltration using tethered hubs and drop-off communication beacons (CERBERUS~\cite{tranzatto2022cerberus}, MARBLE~\cite{biggie2023marble}) or healthy robots positioned at the communications edge (CSIRO Data61~\cite{hudson2022csiro}, Feo Flushing et al.~\cite{feoflushing2016ssrr}). Sparsely connected search-and-rescue coordination~\cite{dahachinanon2023sparse} and connectivity-aware relay algorithms such as CARA~\cite{abuaisheh2022cara} dynamically halt healthy explorers to serve as static relays when link quality degrades. Fault-isolated neuromorphic disaster response has also been investigated for humanoid perception and Byzantine consensus~\cite{kumar2026authority}. By contrast, automated post-fault degraded-mode conversion---masking locomotion actuators and releasing leased tasks on physically immobilized or capsized explorers while keeping their radios active as static SNN repeaters---remains under-explored across retrieved IEEE, SpringerLink, and ScienceDirect literature through December~2026.
+
+Similarly, operator-guided exploration under intermittent connectivity is well established in subterranean supervisory autonomy, notably through iHERO~\cite{tian2024ihero} and flexible supervised autonomy pipelines~\cite{biggie2023marble}. Accordingly, \textsc{NeuroMesh} treats portal-injected hotspot requests and task-rank updates strictly as \emph{Local-Gossip Supervisory Priority Biasing} that propagates hop-by-hop inside connected components without overriding local thermal survival reflexes.
+
+\subsection{Hardware-Aware SNN Efficiency}
+Recent analytical and hardware-aware studies caution against naive compute-only energy claims comparing 45\,nm multiply--accumulate (MAC) and accumulate (AC) operations. Lemaire et al.~\cite{lemaire2022analytical} incorporate memory-access costs alongside arithmetic counts, Dampfhoffer et al.~\cite{dampfhoffer2023snn} show that memory traffic dominates over 95\% of total edge energy (requiring high sparsity for SNNs to outperform efficient ANN accelerators), and Yan et al.~\cite{yan2026energy} formalize analytical sparsity thresholds for SNN inference efficiency. In parallel, wireless neuromorphic split computing~\cite{wu2025split} motivates compact discrete spike payloads over bandwidth-constrained links. Following these critiques, we frame operation-count ratios strictly as analytical arithmetic upper bounds relative to a break-even firing rate, and report measured dense bit-packed wire payloads alongside CPU/ONNX latency.
+
+\section{System Model and Three-Mode Fault Taxonomy}
+\label{sec:model}
+
+\subsection{Confined-Space Topology and Decentralized State}
+Let $\mathcal{V}(t) = \{0, 1, \dots, N\}$ denote the time-varying graph of communicating nodes, where node~$0$ is the stationary portal command station (\texttt{Neuron~0}) outside the tunnel mouth and nodes $i \in \{1, \dots, N\}$ are autonomous micro-UGVs. The primary evaluation environment is a 1:10 scale-compressed twin-bore motorway tunnel modeled on \emph{Tunelul Momaia} ($120\,\text{m} \times 26\,\text{m}$, $0.5\,\text{m/cell}$ occupancy grid): two parallel $8\,\text{m}$-wide bores separated by a $6\,\text{m}$ reinforced-concrete divider wall, linked by three transverse cross-passages at $x = 30\,\text{m}$ ($4\,\text{m}$ wide), $x = 60\,\text{m}$ ($6\,\text{m}$ vehicle passage), and $x = 90\,\text{m}$ ($4\,\text{m}$ wide), with \texttt{Neuron~0} pinned at $(2.0, 13.0)\,\text{m}$. To evaluate zero-shot cross-topology generalization, we additionally use an unseen branching underground mine ($100\,\text{m} \times 50\,\text{m}$, portal at $(2.5, 25.0)\,\text{m}$) with rock pillars forming six $6\,\text{m}$-wide north/south gallery branches and interior dead-end bulkheads.
+
+Each mobile robot senses free space and casualties inside a wall-occluded local field-of-view cone ($r_{\text{fov}} = 6.0\,\text{m}$, $110^\circ$, $19$ rays) with a $1.0\,\text{s}$ dwell requirement for casualty confirmation, maintaining a private local occupancy belief map and unexfiltrated casualty list. Crucially, the portal belief map updates \emph{only} when map patches and casualty reports physically traverse active multi-hop links to \texttt{Neuron~0}; detections stranded on isolated or destroyed units score zero recall.
+
+\subsection{Line-of-Sight RF Mesh and Link-Drop Channel}
+An instantaneous bidirectional physical communication edge $(i, j)$ exists whenever $\|p_i(t) - p_j(t)\|_2 \le R_{\text{comm}}$ ($R_{\text{comm}} = 18.0\,\text{m}$ in tunnel/mine arenas; $1.2\,\text{m}$ virtual RF gate in the $5\,\text{m} \times 5\,\text{m}$ Khepera~IV arena) and the line segment $\overline{p_i p_j}$ is unoccluded by concrete or rock walls. To approximate smoke- and debris-induced packet loss beyond pure geometric occlusion, each packet hop is independently dropped with Bernoulli probability $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$. Dropped packets are neither delivered nor acknowledged and therefore do not reinforce link weights.
+
+\subsection{Thermal ODE and Three-Mode Physical Fault Taxonomy}
+We model 2--3 fire epicenters (predominantly in the incident bore, slowly expanding at $0.0025\,\text{s}^{-1}$) producing a time-varying Gaussian ambient temperature field $T_{\text{env}}(x, y, t)$ ranging from $T_{\text{amb}} = 25^\circ\text{C}$ ($22^\circ\text{C}$ in the mine) up to $T_{\text{core}} = 180^\circ\text{C}$ ($175^\circ\text{C}$ in the mine). Each robot's chassis temperature $T_i(t)$ evolves via a first-order ordinary differential equation:
+\begin{equation}
+\label{eq:thermal_ode}
+\frac{dT_i}{dt} = \frac{T_{\text{env}}(x_i, y_i, t) - T_i}{\tau_{\text{heat}}} + P_{\text{drive}} \|v_i(t)\|_2,
+\end{equation}
+with thermal time constant $\tau_{\text{heat}} = 12.0\,\text{s}$ and self-heating drive coefficient $P_{\text{drive}} = 1.5$. Battery state of charge $\text{SoC}_i(t)$ drains proportionally to elapsed time ($5\times 10^{-4}\,\text{s}^{-1}$) and distance traveled ($8\times 10^{-4}\,\text{m}^{-1}$). Three coupled failure modes govern unit availability:
+\begin{enumerate}
+    \item \textbf{\texttt{THERMAL\_DISTRESS} (Gradual):} Weight decay accelerates past $T_{\text{safe}} = 65^\circ\text{C}$. At $T_{\text{distress}} = 80^\circ\text{C}$, the unit emits high-rate distress spikes and triggers a hard \texttt{RETREAT} reflex toward cooler regions/portal; reaching $T_{\text{lethal}} = 95^\circ\text{C}$ causes permanent thermal burnout (\texttt{DEAD}).
+    \item \textbf{\texttt{DEAD} (Sudden Silence):} Ceiling spalling impacts (hazard rate $\lambda_{\text{hit}} = 10^{-4} + 4\times 10^{-5} \max(0, T_{\text{env}} - T_{\text{amb}})$) or thermal burnout silence the radio immediately, eliminating both mobility and packet forwarding.
+    \item \textbf{\texttt{IMMOBILIZED\_RELAY} (Entrapment/Rollover):} Debris/rubble zones (3--5 per tunnel, 4--6 per mine; rollover rate $0.015\,\text{s}^{-1}$) immobilize the chassis. Locomotion outputs are masked and leased tasks are released, \emph{but the node remains radio-active in the mesh} to forward spikes and exfiltration packets across dead zones.
+\end{enumerate}
+
+\subsection{Continuous-Time Liveness Lease Attenuation}
+As standard MANET watchdog mechanics (rather than a standalone novelty claim), each robot $i$ maintains an exponentially attenuated neighbor liveness lease $L_{ij}(t_k) \in [0, 1]$ over irregular update intervals $\Delta t_k$:
+\begin{equation}
+\label{eq:liveness}
+L_{ij}(t_k) =
+\begin{cases}
+1.0, & \text{heartbeat received from } j \text{ in } (t_{k-1}, t_k],\\
+L_{ij}(t_{k-1})\, e^{-\Delta t_k / \tau_{\text{hb}}}, & \text{otherwise},
+\end{cases}
+\end{equation}
+with $\tau_{\text{hb}} = 1.5\,\text{s}$ and pruning threshold $\theta_{\text{dead}} = 0.25$ (eviction after $\tau_{\text{hb}}\ln(1/\theta_{\text{dead}}) \approx 2.08\,\text{s}$ of silence). Upon pruning edge $(i, j)$, node~$i$ marks tasks leased by $j$ as orphaned and broadcasts a 2-hop \texttt{PEER\_LOST} packet strictly within its connected component so surviving peers can reclaim them.
+
+\section{Architecture and Two-Stage Training}
+\label{sec:arch}
+\todo{Draft Section IV (exact continuous-time exponential integrator for $w_{ij}$, ACK-gated downstream $\dot{\Phi}_{ij}$, CT-LIF message-passing cell, lateral inhibition, Local-Gossip Supervisory Priority Biasing, CTDE BC+DAgger $\to$ Semi-MDP PPO).}
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+\todo{Draft Section V (30-seed protocol on \texttt{9001--9030}, medians/IQRs/bootstrapped 95\% CIs/Wilcoxon + Holm--Bonferroni, Momaia + zero-shot Branching Mine vs. \texttt{GRU-GINE}, \texttt{Dense-GNN}, \texttt{T-E-AntHocNet}, Fixed-Weight, No-Relay-Reuse, \texttt{AODV+Greedy}, Global Oracle; factorial ablations \& $p_{\text{drop}}$ sweep; wire bytes, $\bar{S}$ vs. 0.375 break-even, analytical upper bound & CPU/ONNX latency; 3-robot Khepera~IV PoC).}
+
+\section{Limitations and Threats to Validity}
+\label{sec:limitations}
+\todo{Draft Section VI (disk+Bernoulli RF, 3-robot lab scale, deferred \texttt{CBBA}~\cite{choi2009cbba} \& \texttt{MAPPO/QMIX}, memory-dominated analytical energy bound, manual Scopus/WoS follow-up).}
+
+\section{Conclusion}
+\label{sec:conclusion}
+\todo{Draft Section VII (synthesis and future work).}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

@@ -1,0 +1,100 @@
+name: branching_mine
+description: "Unseen branching underground mine topology for zero-shot cross-topology evaluation"
+
+map:
+  width_m: 100.0
+  height_m: 50.0
+  resolution_m: 0.5
+  portal_xy: [2.5, 25.0]
+  spawn_box:
+    x_min: 1.5
+    x_max: 6.5
+    y_min: 21.0
+    y_max: 29.0
+  # Main haulage drift along y=20..30 branching into north (y=36..48) and south (y=2..14) adits
+  # separated by thick rock pillars that block RF line-of-sight
+  walls:
+    # Outer perimeter walls
+    - [0.0, 0.0, 100.0, 2.0]
+    - [0.0, 48.0, 100.0, 50.0]
+    - [98.0, 2.0, 100.0, 48.0]
+    # Entry funnel walls keeping portal open at y=20..30
+    - [0.0, 2.0, 2.0, 20.0]
+    - [0.0, 30.0, 2.0, 48.0]
+    # South rock pillars (between main drift y=20 and south gallery y=2..14)
+    - [2.0, 14.0, 22.0, 20.0]     # Blocks before branch S1 (x=22..28)
+    - [28.0, 14.0, 54.0, 20.0]    # Between branch S1 and S2 (x=54..60)
+    - [60.0, 14.0, 82.0, 20.0]    # Between branch S2 and S3 (x=82..88)
+    - [88.0, 14.0, 98.0, 20.0]
+    # North rock pillars (between main drift y=30 and north gallery y=36..48)
+    - [2.0, 30.0, 18.0, 36.0]     # Blocks before branch N1 (x=18..24)
+    - [24.0, 30.0, 48.0, 36.0]    # Between branch N1 and N2 (x=48..54)
+    - [54.0, 30.0, 76.0, 36.0]    # Between branch N2 and N3 (x=76..82)
+    - [82.0, 30.0, 98.0, 36.0]
+    # Interior stope bulkheads creating dead-end pockets and alternate loops
+    - [40.0, 2.0, 43.0, 9.0]
+    - [68.0, 41.0, 71.0, 48.0]
+    - [68.0, 23.0, 74.0, 27.0]    # Mid-drift pillar forcing split LOS
+  cross_passages:
+    - {name: branch_s1, x: 25.0, width_m: 6.0, y_min: 14.0, y_max: 20.0}
+    - {name: branch_s2, x: 57.0, width_m: 6.0, y_min: 14.0, y_max: 20.0}
+    - {name: branch_s3, x: 85.0, width_m: 6.0, y_min: 14.0, y_max: 20.0}
+    - {name: branch_n1, x: 21.0, width_m: 6.0, y_min: 30.0, y_max: 36.0}
+    - {name: branch_n2, x: 51.0, width_m: 6.0, y_min: 30.0, y_max: 36.0}
+    - {name: branch_n3, x: 79.0, width_m: 6.0, y_min: 30.0, y_max: 36.0}
+
+comm:
+  r_comm_m: 18.0
+  require_los: true
+  tau_hb_s: 1.5
+  theta_dead: 0.25
+
+sensor:
+  fov_range_m: 6.0
+  fov_deg: 110.0
+  num_rays: 19
+  casualty_detect_dwell_s: 1.0
+
+robot:
+  default_count: 20
+  max_speed_mps: 2.0
+  radius_m: 0.4
+  battery_drain_per_s: 0.0005
+  battery_drain_per_m: 0.0008
+  path_inflate_m: 0.5
+  waypoint_reach_m: 0.75
+
+hazards:
+  ambient_temp_c: 22.0
+  core_temp_max_c: 175.0
+  tau_heat_s: 12.0
+  p_drive: 1.5
+  temp_safe_c: 65.0
+  temp_distress_c: 80.0
+  temp_lethal_c: 95.0
+  num_fires_range: [2, 3]
+  fire_x_range: [20.0, 90.0]
+  fire_primary_y_range: [4.5, 11.5]
+  fire_secondary_y_range: [38.5, 45.5]
+  fire_secondary_prob: 0.45
+  fire_sigma_x_range: [6.5, 11.0]
+  fire_sigma_y_range: [3.5, 5.5]
+  fire_growth_rate_per_s: 0.0025
+  num_rubble_zones_range: [4, 6]
+  rubble_x_range: [15.0, 92.0]
+  rubble_radius_x_range: [2.5, 4.5]
+  rubble_radius_y_range: [2.0, 3.5]
+  rubble_rollover_rate_per_s: 0.015
+  spalling_ambient_rate_per_s: 0.0001
+  spalling_thermal_coeff: 0.00004
+  num_casualties_range: [6, 12]
+  casualty_x_range: [14.0, 94.0]
+
+mission:
+  horizon_s: 240.0
+  dt_s: 0.1
+
+seeds:
+  train: [1000, 1299]
+  val: [2000, 2009]
+  test: [9001, 9030]

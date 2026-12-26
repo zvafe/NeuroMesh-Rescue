@@ -1,0 +1,21 @@
+{
+  "map": "configs/momaia_tunnel.yaml",
+  "config": "configs/train_default.yaml",
+  "tag": "s010",
+  "train_seeds": [
+    1000,
+    1029
+  ],
+  "num_episodes": 30,
+  "epochs": 25,
+  "target_spike_rate": 0.1,
+  "train_drop_prob": 0.05,
+  "lambda_homeo": 4.0,
+  "snn_role_params": 24742,
+  "dense_params": 24742,
+  "gru_params": 24542,
+  "final_snn_acc": 0.929876252209782,
+  "final_snn_firing_rate": 0.12285630628466607,
+  "final_dense_acc": 0.944563793555148,
+  "final_gru_acc": 0.9154833638983495
+}

@@ -1,0 +1,286 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit, calc}
+
+% Visual-idea callout box for the author (remove before camera-ready submission)
+\definecolor{notebg}{RGB}{247,249,252}
+\definecolor{noteborder}{RGB}{52,101,164}
+\newcommand{\visualnote}[2]{%
+  \begin{figure}[t]
+  \centering
+  \fcolorbox{noteborder}{notebg}{%
+    \begin{minipage}{0.94\columnwidth}
+    \vspace{3pt}
+    \textbf{\color{noteborder}[VISUAL IDEA: #1]}\\[2pt]
+    {\footnotesize #2}
+    \vspace{3pt}
+    \end{minipage}
+  }
+  \end{figure}
+}
+
+\begin{document}
+
+\title{Fault-Tolerant Decentralized Task Allocation for Multi-Robot Tunnel Exploration Using Spiking Graph Networks}
+
+\author{
+\IEEEauthorblockN{1\textsuperscript{st} [Your Name]}
+\IEEEauthorblockA{\textit{Faculty of Automatic Control and Computers}\\
+\textit{National University of Science and Technology}\\
+\textit{Politehnica of Bucharest}\\
+Bucharest, Romania\\
+{[your.email]@stud.acs.upb.ro}}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Andrei Mateescu}
+\IEEEauthorblockA{\textit{Faculty of Automatic Control and Computers}\\
+\textit{National University of Science and Technology}\\
+\textit{Politehnica of Bucharest}\\
+Bucharest, Romania\\
+andrei.mateescu0612@upb.ro}
+}
+
+\maketitle
+
+\begin{abstract}
+Emergency reconnaissance inside post-fire highway tunnels exposes mobile robots to high ambient heat, falling debris, and concrete walls that restrict radio communication to short line-of-sight hops. Centralized planners break down under these conditions because robots frequently lose contact with the command station. This paper presents NeuroMesh (v0.8), a decentralized multi-robot task-allocation and communication architecture built around a parameter-shared spiking graph neural network. Each robot runs an identical two-layer leaky integrate-and-fire cell over its local one-hop neighborhood, exchanges 83-byte bit-packed binary spike packets, plans paths strictly on its own belief map, and coordinates task claims through local lateral inhibition and time-limited leases. Physically immobilized robots disable motion, release their tasks, and remain active as static radio relays, while low-battery or overheated units retreat to a portal charging dock. In 30-seed simulations on a scaled twin-bore tunnel and an unseen branching mine, NeuroMesh achieves 66.7\% to 75.0\% median casualty recall while cutting median thermal robot losses from 11--14 units in classical routing baselines down to 1--4 units.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Multi-Robot Task Allocation, Spiking Neural Networks, Graph Neural Networks, Fault Tolerance, Tunnel Exploration, Multi-Hop Relaying.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Autonomous mobile robots are increasingly studied for hazardous inspection and emergency reconnaissance where human entry is delayed by smoke, heat, or structural collapse~\cite{xu2026tunnelfire}. Bored highway tunnels present a difficult instance of this problem. After a multi-vehicle or electric-vehicle fire, reinforced concrete walls block long-range wireless links, fire plumes raise ambient temperatures rapidly~\cite{su2026dualtunnel}, and debris can trap or destroy individual units.
+
+In such environments, deploying a team of small, low-cost unmanned ground vehicles from the tunnel entrance offers faster coverage and higher resilience than a single large platform. However, centralized coordination is impractical when radio connectivity breaks into short line-of-sight hops. A casualty sighting or map update that stays on an isolated or destroyed robot does not reach the portal command station. Consequently, the team must simultaneously explore unknown areas, maintain multi-hop relay chains back to the entrance, rotate robots out of high-temperature zones, and reassign tasks whenever a teammate fails.
+
+Simulators play a key role in developing and testing these decentralized policies. They allow repeatable evaluation across dozens of randomized fire, debris, and packet-loss scenarios before transferring the software to physical laboratory robots such as the K-Team Khepera~IV.
+
+This paper describes the design and evaluation of NeuroMesh~v0.8, a decentralized spiking graph architecture for fault-tolerant tunnel exploration. Rather than claiming biological equivalence or CPU speedup over non-spiking networks, the contribution is a systems design that couples task allocation with multi-hop binary spike routing (fixed 83-byte neighbor packets propagating up to 8 hops per decision step), matches equal-capacity continuous graph networks in casualty recall, and keeps physically immobilized robots active inside the same graph as static radio relays. Each robot executes the same policy using only local sensor data and one-hop neighbor messages, with zero access to global map or ground-truth state during execution. The remainder of this paper is organized as follows. Section~\ref{sec:sota} reviews related work in decentralized task allocation, spiking controllers, and subterranean relaying. Section~\ref{sec:setup} defines the simulation environments, fault models, and v0.8 decentralization rules. Section~\ref{sec:arch} details the spiking graph cell, lateral inhibition, and 83-byte distributed packet format. Section~\ref{sec:training} presents the training pipeline and baselines. Section~\ref{sec:results} reports benchmark and efficiency results, Section~\ref{sec:discussion} discusses practical tradeoffs, and Section~\ref{sec:conclusions} concludes with directions for physical hardware tests.
+
+\section{State of the Art}
+\label{sec:sota}
+
+Classical decentralized multi-robot task allocation relies on auction and optimization algorithms. Choi et al.~\cite{choi2009cbba} introduced the Consensus-Based Bundle Algorithm (CBBA), which produces conflict-free task assignments over connected graphs. More recently, Ito et al.~\cite{ito2025energy} formulated energy-aware task allocation for multi-mode robot teams as a graph-encoded constrained optimization problem with convergence guarantees. However, auction and optimization methods assume stable connectivity or centralized solving and do not jointly manage multi-hop packet relaying, chassis heating, or post-fault hardware reuse.
+
+Graph neural networks (GNNs) have been applied to decentralized coordination by sharing parameters across robot nodes. Goarin and Loianno~\cite{goarin2024dgnnga} proposed DGNN-GA, a decentralized heterogeneous GNN for multi-robot goal assignment under restricted communication without an initial conflict-free guess. Peng et al.~\cite{peng2024gatar} introduced GATAR, a graph attention allocator for heterogeneous UGV--UAV target localization, while Zhang et al.~\cite{zhang2025stfrl} and Ratnabala et al.~\cite{ratnabala2025magnnet} combined GNNs with CTDE reinforcement learning. Recurrent graph policies such as Graph~GRU~\cite{chen2025graphgru} and GRU-NPPO~\cite{lu2026grunppo} show that temporal memory improves navigation and multipath routing, while Lu et al.~\cite{lu2025cmice} paired communication filtering with CNN-based multi-agent TD3 for exploration under blocked links.
+
+Spiking neural networks (SNNs) offer event-driven computation and compact binary communication. Yin et al.~\cite{yin2024dysign} and Li et al.~\cite{li2024spikegcl} studied spiking graph networks on representation benchmarks, while Zhu et al.~\cite{zhu2024snnswarm}, Jimenez-Romero et al.~\cite{jimenezromero2024emergent}, and Zanatta et al.~\cite{zanatta2024spikegym} applied SNNs to swarm control and reinforcement learning. Du et al.~\cite{du2026snnecc} combined SNNs with event-triggered consensus control to lower communication frequency in multi-agent systems, and Thousif et al.~\cite{thousif2026deals} built a decentralized SNN allocator for perimeter defense using independent per-robot networks with external bidding. Hardware analyses by Horowitz~\cite{horowitz2014energy}, Lemaire et al.~\cite{lemaire2022analytical}, Dampfhoffer et al.~\cite{dampfhoffer2023snn}, and Yan et al.~\cite{yan2026energy} note that memory traffic dominates edge energy, so SNN efficiency must be evaluated alongside wire payload size~\cite{wu2025split}.
+
+In mobile ad-hoc networks, adaptive routing algorithms such as AntHocNet~\cite{dicaro2005anthocnet}, ACOLBR~\cite{dholey2022acolbr}, and Ant Backpressure~\cite{erfaniantaghvayi2026antbp} update link weights based on delivery feedback, while TARA~\cite{tang2005tara} and HTTRP~\cite{bouldjadj2020httrp} divert traffic away from hot or depleted nodes. For subterranean exploration, DARPA SubT teams such as CERBERUS~\cite{tranzatto2022cerberus}, CSIRO Data61~\cite{hudson2022csiro}, and MARBLE~\cite{biggie2023marble} maintained links using dropped beacons or healthy parked relays~\cite{feoflushing2016ssrr,abuaisheh2022cara,dahachinanon2023sparse}. Most recently, Ge et al.~\cite{ge2026nexus} presented Nexus, which predicts tunnel radio channel quality to switch healthy robots between explorer and messenger roles, and Tian et al.~\cite{tian2024ihero} studied operator guidance under scarce communication. Automatically repurposing physically immobilized robots into static radio relays while coupling link health directly into a learned spiking allocator remains underexplored.
+
+\section{System Model and Simulation Setup}
+\label{sec:setup}
+
+\subsection{Environments and Physical Model}
+The primary test environment models a 1:10 scaled version of Tunelul Momaia on Romania's A1 motorway~\cite{cnair2026momaia}. The arena measures $120\,\text{m} \times 26\,\text{m}$ at $0.5\,\text{m}$ grid resolution and contains two parallel $8\,\text{m}$ bores separated by a $6\,\text{m}$ concrete wall, connected by three cross-passages at $x = 30\,\text{m}$, $60\,\text{m}$, and $90\,\text{m}$. A stationary portal command station (Node~0) is located at $(2.0, 13.0)\,\text{m}$. To test zero-shot generalization, the same trained policy is evaluated without retraining on an unseen branching underground mine ($100\,\text{m} \times 50\,\text{m}$) with six galleries and dead-end bulkheads.
+
+Each benchmark run deploys $N = 16$ mobile robots over a $240\,\text{s}$ mission horizon ($\Delta t = 0.2\,\text{s}$). Robots move at up to $2.0\,\text{m/s}$ and scan free space and casualties inside a $6.0\,\text{m}$, $110^\circ$ field-of-view cone (19 rays) with a $1.0\,\text{s}$ dwell time to confirm a casualty. A bidirectional radio link exists between two robots when their distance is within $R_{\text{comm}} = 18.0\,\text{m}$ and the line segment between them clears all walls. Each packet hop is dropped independently with probability $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.62, every node/.style={font=\scriptsize}]
+  % Outer walls
+  \draw[line width=1.2pt, fill=gray!12] (0,0) rectangle (12,3.4);
+  % Bore A and Bore B
+  \fill[white] (0.2,0.3) rectangle (11.8,1.3);
+  \fill[white] (0.2,2.1) rectangle (11.8,3.1);
+  % Vestibule & cross passages
+  \fill[white] (0.2,0.3) rectangle (1.2,3.1);
+  \fill[white] (3.2,1.3) rectangle (3.7,2.1);
+  \fill[white] (6.0,1.3) rectangle (6.7,2.1);
+  \fill[white] (9.0,1.3) rectangle (9.5,2.1);
+  % Charging dock
+  \draw[dashed, blue!70!black, fill=blue!10] (0.25,0.8) rectangle (1.15,2.6);
+  \node[blue!70!black, align=center] at (0.7,1.7) {Portal\\Dock\\(N0)};
+  % Fire plume
+  \fill[red!25] (7.6,0.8) ellipse (1.1 and 0.45);
+  \fill[red!55] (7.6,0.8) ellipse (0.55 and 0.25);
+  \node[red!70!black] at (7.6,0.8) {Fire};
+  % Robots & links
+  \node[circle, draw, fill=green!40, inner sep=1.8pt] (r1) at (2.4,2.6) {};
+  \node[circle, draw, fill=orange!60, inner sep=1.8pt] (r2) at (5.0,2.6) {};
+  \node[circle, draw, fill=cyan!45, inner sep=1.8pt] (r3) at (8.2,2.6) {};
+  \node[circle, draw, fill=green!40, inner sep=1.8pt] (r4) at (10.5,0.8) {};
+  \draw[->, thick, blue!70!black] (r4) -- (r3);
+  \draw[->, thick, blue!70!black] (r3) -- (r2);
+  \draw[->, thick, blue!70!black] (r2) -- (r1);
+  \draw[->, thick, blue!70!black] (r1) -- (1.15,2.2);
+  \node[above] at (5.0,2.8) {\tiny Immobilized Relay};
+  \node[above] at (8.2,2.8) {\tiny Mobile Relay};
+  \node[below] at (10.5,0.5) {\tiny Scout};
+  \node[right] at (0.2,3.65) {\footnotesize Crude Sketch: Twin-Bore Tunnel, Portal Dock \& Multi-Hop Chain};
+\end{tikzpicture}
+\caption{Crude schematic of the twin-bore tunnel layout. Replace with a rendered map from \texttt{v0.8/figures/fig2\_topologies.pdf} annotated with the portal charging dock, rubble zones, fire plumes, and an active multi-hop relay path.}
+\label{fig:tunnel_sketch}
+\end{figure}
+
+\subsection{Thermal, Battery, and Three-Mode Fault Model}
+Two to three growing fire plumes produce an ambient temperature field $T_{\text{env}}(x,y,t)$ up to $180^\circ\text{C}$ (attenuated by $80\%$ across concrete walls). Each robot's chassis temperature $T_i(t)$ follows a first-order thermal ODE:
+\begin{equation}
+\frac{dT_i}{dt} = \frac{T_{\text{env}}(x_i,y_i,t) - T_i}{\tau_{\text{heat}}} + P_{\text{drive}} \|v_i(t)\|_2,
+\end{equation}
+with $\tau_{\text{heat}} = 12.0\,\text{s}$ and $P_{\text{drive}} = 0.5\,^\circ\text{C}\cdot\text{m}^{-1}$. Battery state of charge $\text{SoC}_i(t) \in [0, 1]$ drains at $5\times 10^{-4}\,\text{s}^{-1} + 8\times 10^{-4}\,\text{m}^{-1}$. Three failure modes occur during missions:
+\begin{enumerate}
+  \item \textbf{Thermal Distress:} Above $T_{\text{safe}} = 65^\circ\text{C}$, link weights decay faster. At $80^\circ\text{C}$, a hysteresis retreat latch engages until the robot cools below $65^\circ\text{C}$. Reaching $95^\circ\text{C}$ causes permanent burnout.
+  \item \textbf{Sudden Failure (Dead):} Ceiling spalling, thermal burnout, or $\text{SoC}_i = 0$ silences the robot completely.
+  \item \textbf{Immobilized Relay:} Rolling over in rubble zones disables wheel motion and releases leased tasks, but keeps the radio active so the unit forwards spikes and data packets across dead zones.
+\end{enumerate}
+
+\subsection{Zero-Leak Decentralization and Charging in v0.8}
+Version~0.8 removes all remaining simulation shortcuts so that every decision uses strictly local state:
+\begin{itemize}
+  \item \textbf{Belief-map optimistic A*:} Each robot plans paths strictly on its own \texttt{LocalBeliefMap} (treating unknown cells as passable) and replans automatically whenever new sensor rays or merged map patches reveal a blocking wall.
+  \item \textbf{Partition-tolerant task leases:} Global task-lease dictionaries are replaced by per-node local tables. Leases gossip over live 1-hop heartbeats, decay locally via time-to-live (TTL), and expire independently across disconnected radio partitions. When a robot retreats or rolls over, it broadcasts a \texttt{TASK\_RELEASE} or \texttt{SOS\_STATIC\_RELAY} packet so reachable peers immediately reclaim the orphaned task.
+  \item \textbf{Portal charging dock and low-SoC latch:} Stationary retreating robots inside the $6.0\,\text{m}$ portal vestibule recharge at $0.025\,\text{s}^{-1}$ up to $100\%$. A low-battery latch triggers retreat when $\text{SoC}_i \le 0.25$ (or below estimated return energy plus a $0.10$ margin) and clears only at $\text{SoC}_i \ge 0.85$.
+\end{itemize}
+
+\section{NeuroMesh v0.8 Architecture}
+\label{sec:arch}
+
+\subsection{Two-Layer Spiking Graph Cell}
+Each robot executes an identical copy of \texttt{NeuroMeshSNNCell} ($27{,}047$ total parameters; $24{,}742$ for the role policy and $2{,}305$ for the task-scoring head) over its active 1-hop neighborhood graph.
+
+The local node input $x_i \in \mathbb{R}^{12}$ contains normalized position $(x, y)$, heading $(\sin\theta, \cos\theta)$, normalized chassis temperature, heating rate $dT/dt$, battery $\text{SoC}$, mobility flag, unexfiltrated casualty count, normalized hop distance to the portal, local frontier count, and gossiped operator priority bias. Each directed 1-hop edge $(j \to i)$ carries $e_{ji} \in \mathbb{R}^6$: normalized distance, link weight $w_{ji}$, heartbeat liveness $L_{ji}$, neighbor distress rate, neighbor hop count, and neighbor mobility flag.
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=5mm and 5mm,
+  box/.style={rectangle, draw, rounded corners=2pt, align=center, font=\scriptsize, minimum height=6mm, inner sep=3pt},
+  arr/.style={-{Latex[length=1.8mm]}, semithick}
+]
+  \node[box, fill=gray!10] (in) {Local State\\$x_i \in \mathbb{R}^{12}$};
+  \node[box, fill=blue!10, right=of in] (enc) {Encoder\\MLP (64)};
+  \node[box, fill=orange!15, right=of enc] (l1) {GINE-1 +\\LIF $(u_1, s_1)$};
+  \node[box, fill=orange!15, right=of l1] (l2) {GINE-2 +\\LIF $(u_2, s_2)$};
+  \node[box, fill=green!12, below=6mm of l2] (head) {Role Head (4)\\+ Task Head (1)};
+  \node[box, fill=yellow!15, below=6mm of l1] (edge) {1-Hop RF Neighbors\\83 B Spike Packets};
+
+  \draw[arr] (in) -- (enc);
+  \draw[arr] (enc) -- (l1);
+  \draw[arr] (l1) -- (l2);
+  \draw[arr] (l2) -- node[right, font=\tiny] {$\bar{s}_2$} (head);
+  \draw[arr] (edge) -- (l1);
+  \draw[arr] (edge) -| (l2);
+  \draw[arr, dashed] (l2.north) -- ++(0,3.5mm) -| node[pos=0.25, above, font=\tiny] {4 substeps ($s_2$ feedback)} (l1.north);
+\end{tikzpicture}%
+}
+\caption{Crude block diagram of the per-robot spiking graph cell. Replace with a polished vector diagram showing the persistent membranes $(u_1, u_2)$, the exact 83-byte packet layout, and the lateral inhibition stage.}
+\label{fig:arch_sketch}
+\end{figure}
+
+At each decision interval $\Delta t$, the persistent membrane potentials $(u_1, u_2) \in \mathbb{R}^{64}$ decay continuously by $\exp(-\Delta t / \tau_m)$ with $\tau_m = 5.0\,\text{s}$. The cell then runs $K_{\text{sub}} = 4$ internal substeps using two edge-conditioned GINE message-passing layers and soft-reset LIF updates ($\beta = 0.85$, threshold $\theta = 1.0$):
+\begin{align}
+u_1^{(k)} &= \beta u_1^{(k-1)} + x_{\text{enc}} + \text{GINE}_1(s_2^{(k-1)}, E) - \theta s_1^{(k-1)}, \\
+u_2^{(k)} &= \beta u_2^{(k-1)} + x_{\text{enc}} + \text{GINE}_2(s_1^{(k)}, E) - \theta s_2^{(k-1)},
+\end{align}
+where spikes $s = H(u - \theta)$ use a smooth arctangent surrogate gradient ($\alpha = 2.0$) during training. Because each substep executes two graph layers, spiking information propagates up to 8 hops across a relay chain in one decision epoch. Averaging $s_2$ across the 4 substeps produces a firing-rate vector fed into a 4-way role head (\texttt{SCOUT}, \texttt{RELAY}, \texttt{MULE}, \texttt{RETREAT}) and a task-affinity head.
+
+\subsection{Link Weights, Lateral Inhibition, and 83-Byte Wire Format}
+Neighbor heartbeat liveness decays exponentially with $\tau_{\text{hb}} = 1.5\,\text{s}$ and prunes silent peers below $\theta_{\text{dead}} = 0.25$ (after $2.08\,\text{s}$). Link weights $w_{ij}(t)$ update via an exact analytical exponential integrator driven by acknowledged packets moving closer to the portal, while accelerating decay when either endpoint overheats or runs low on battery.
+
+When multiple robots bid on the same exploration sector or orphaned task, v0.8 resolves conflicts deterministically using a strict total order on \texttt{(bid, -distance, -robot\_id)}. Bids combine the distance penalty (scaled by $1 - \text{SoC}_i$ so healthier robots win deeper targets), orphan priority bonus, and a bounded $0.5 \tanh(\cdot)$ affinity score from the SNN \texttt{task\_head}.
+
+For physical deployment on Khepera~IV robots via ROS~2 Jazzy, v0.8 implements a distributed node runtime (\texttt{KheperaLocalBrain}) that executes only a single robot's local update using 83-byte neighbor packets: 6 bytes of framing (magic, sequence, CRC16), 1 byte for node ID, 12 bytes for 6 float16 edge features, and 64 bytes of bit-packed binary spikes (2 layers $\times$ 4 substeps $\times$ 64 channels).
+
+\visualnote{Figure 3 — Power \& Thermal Hysteresis State Machine}{
+Draw a clean state-transition diagram showing the 5 active robot modes (\texttt{SCOUT}, \texttt{RELAY}, \texttt{MULE}, \texttt{RETREAT/CHARGING}, \texttt{IMMOBILIZED\_RELAY}) and the exact triggers: $T \ge 80^\circ\text{C} \to$ \texttt{RETREAT} (clears at $65^\circ\text{C}$), $\text{SoC} \le 0.25 \to$ \texttt{RETREAT} + \texttt{TASK\_RELEASE} (clears at $\text{SoC} \ge 0.85$ in portal dock), and rubble rollover $\to$ \texttt{IMMOBILIZED\_RELAY} + \texttt{SOS\_STATIC\_RELAY}.
+}
+
+\section{Training Methodology and Baselines}
+\label{sec:training}
+
+Training uses a two-stage CTDE pipeline on an NVIDIA RTX~5060~Ti GPU while keeping execution strictly decentralized:
+\begin{enumerate}
+  \item \textbf{Stage 1 (Behavior Cloning + DAgger):} All learned models are initialized on matched 60\,s privileged-teacher demonstrations (37 epochs) followed by independent on-policy DAgger iterations to cover out-of-distribution states.
+  \item \textbf{Stage 2 (Semi-MDP PPO):} The spiking actor is fine-tuned with clipped PPO using a centralized non-spiking graph critic that is discarded at test time. Only validation-improving updates are accepted.
+\end{enumerate}
+
+NeuroMesh~Full is evaluated against equal-capacity learned baselines (\texttt{Dense-GNN} with $24{,}742$ parameters and stateful \texttt{GRU-GINE} with $24{,}542$ parameters), classical decentralized routing baselines (\texttt{AODV+Greedy} and thermal/energy-aware \texttt{T-E-AntHocNet}), a centralized \texttt{Global Oracle} upper bound, and four targeted ablations (\texttt{NoThermalRotation}, \texttt{NoLateralInhibition}, \texttt{NoRelayReuse}, and \texttt{FixedWeight}). All decentralized policies share the identical $80^\circ\text{C} \to 65^\circ\text{C}$ thermal retreat reflex.
+
+\visualnote{Figure 4 — Stage 1 \& Stage 2 Training Curves}{
+Reuse \texttt{v0.8/figures/fig6\_training\_curves.pdf} showing validation accuracy during BC+DAgger and validation recall climb during Stage~2 PPO. Follow Mateescu's style: state the X-axis (epochs/updates), Y-axis (recall/loss), and note the exact convergence point in 2--3 plain sentences.
+}
+
+\section{Results}
+\label{sec:results}
+
+\subsection{30-Seed Full Benchmark Suite}
+Table~\ref{tab:main_results} summarizes median exfiltrated casualty recall, portal map coverage, and median thermal robot deaths across 30 disjoint test seeds (\texttt{9001--9030}) on Tunelul Momaia and the unseen branching mine at $p_{\text{drop}} = 0.0$ and $p_{\text{drop}} = 0.25$.
+
+\begin{table}[t]
+\centering
+\caption{30-Seed Median Benchmark Results (16 Robots, 240\,s Horizon)}
+\label{tab:main_results}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Method} & \textbf{Momaia} & \textbf{Momaia} & \textbf{Mine} & \textbf{Mine} \\
+ & \textbf{Rec. / Dth} & \textbf{Rec. / Dth} & \textbf{Rec. / Dth} & \textbf{Rec. / Dth} \\
+ & ($p=0.0$) & ($p=0.25$) & ($p=0.0$) & ($p=0.25$) \\
+\midrule
+Global Oracle (upper) & 100.0\% / 3.0 & 100.0\% / 2.5 & 100.0\% / 1.0 & 100.0\% / 1.0 \\
+\midrule
+\textbf{NeuroMesh Full} & \textbf{66.7\% / 4.0} & \textbf{56.3\% / 2.0} & \textbf{75.0\% / 1.0} & \textbf{66.7\% / 1.0} \\
+NeuroMesh BC-Only & 55.1\% / 0.0 & 47.2\% / 0.0 & 50.0\% / 0.0 & 50.0\% / 0.0 \\
+GRU-GINE (equal cap.) & 63.6\% / 2.0 & 55.1\% / 1.0 & 71.4\% / 1.0 & 65.2\% / 1.0 \\
+Dense-GNN (stateless) & 65.2\% / 3.0 & 52.8\% / 1.0 & 70.7\% / 1.0 & 66.7\% / 1.0 \\
+AODV + Greedy & 52.3\% / 13.0 & 50.0\% / 14.0 & 73.2\% / 12.0 & 68.3\% / 11.0 \\
+T-E-AntHocNet & 50.0\% / 14.0 & 50.0\% / 14.0 & 72.5\% / 12.5 & 70.7\% / 11.0 \\
+\midrule
+No Thermal Rotation & 66.7\% / 12.0 & 50.0\% / 12.0 & 75.0\% / 8.5 & 66.7\% / 8.0 \\
+No Lateral Inhibition & 0.0\% / 0.0 & 0.0\% / 0.0 & 0.0\% / 0.0 & 0.0\% / 0.0 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On Tunelul Momaia at $p_{\text{drop}} = 0.0$, NeuroMesh~Full reaches $66.7\%$ median recall and $59.0\%$ portal coverage with $4.0$ median thermal deaths, outperforming \texttt{AODV+Greedy} ($52.3\%$, $13.0$ deaths) and \texttt{T-E-AntHocNet} ($50.0\%$, $14.0$ deaths), as well as \texttt{GRU-GINE} ($63.6\%$) and \texttt{Dense-GNN} ($65.2\%$). Under $25\%$ packet loss, NeuroMesh~Full remains the top decentralized policy on Momaia ($56.3\%$ recall, $2.0$ deaths). On the unseen branching mine, NeuroMesh~Full achieves $75.0\%$ recall at $p_{\text{drop}} = 0.0$ with only $1.0$ median thermal death, compared to $12.0$--$12.5$ deaths for classical routing.
+
+\visualnote{Figure 5 — Recall \& Thermal Deaths vs. Packet Loss ($p_{\text{drop}}$)}{
+Reuse \texttt{v0.8/figures/fig3\_benchmark\_pdrop.pdf}. Add a paired bar/box plot showing median casualty recall (top) and median thermal deaths (bottom) across $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$ so the 3$\times$--12$\times$ survival advantage over classical routing jumps out visually.
+}
+
+\subsection{v0.8 Zero-Leak Regression Check}
+After removing ground-truth path planning leaks and adding TTL task leases and the portal charging dock in v0.8, a 10-seed regression suite (\texttt{9001--9010}, $p_{\text{drop}} = 0.0$) verified that performance holds without oracle access. On Momaia, NeuroMesh~Full maintains $66.7\%$ median recall and improves portal coverage to $61.8\%$ (fault recovery latency $0.40\,\text{s}$), compared to $53.6\%$ recall and $42.3\%$ coverage for \texttt{AODV+Greedy}. On the branching mine, NeuroMesh~Full achieves $75.0\%$ recall, $57.6\%$ coverage, $1.5$ thermal deaths, and $0.85\,\text{s}$ fault-recovery latency (vs. $16.0\,\text{s}$ for \texttt{AODV+Greedy}). Removing lateral inhibition in v0.8 drops coverage from $61.8\%$ to $44.4\%$ on Momaia and from $57.6\%$ to $40.6\%$ on the mine.
+
+\visualnote{Figure 6 — v0.8 Role, Charging \& Fault-Handoff Timeline}{
+Plot a stacked area chart or Gantt timeline from the new v0.8 \texttt{role\_history} telemetry on seed 9001: X-axis = mission time ($0$--$240\,\text{s}$), Y-axis = robot IDs ($1$--$16$) color-coded by mode (\texttt{SCOUT}, \texttt{RELAY}, \texttt{MULE}, \texttt{CHARGING}, \texttt{IMMOBILIZED\_RELAY}, \texttt{DEAD}) with markers where orphaned tasks are released and reclaimed within $<1\,\text{s}$.
+}
+
+\subsection{Spiking Activity, Wire Payload, and Inference Latency}
+Across benchmark runs, NeuroMesh~Full maintains a healthy, non-collapsed mean firing rate of $\bar{S}_{\text{tot}} = 0.157$ (Layer~1: $0.149$, Layer~2: $0.165$), well below the conservative $0.375$ arithmetic break-even threshold. On the radio channel, the bit-packed 83-byte packet reduces per-neighbor payload size by $43.5\%$ compared to 1-step int8 frames ($147\,\text{B}$) and by $69.8\%$ compared to fp16 frames ($275\,\text{B}$).
+
+For single-thread CPU ONNX inference at $N = 16$ robots (48 edges), median latency is $0.083\,\text{ms}$ for the SNN (compared to $0.025\,\text{ms}$ for \texttt{Dense-GNN} and $0.036\,\text{ms}$ for \texttt{GRU-GINE}), with maximum PyTorch-to-ONNX numerical error of $1.9 \times 10^{-6}$. All three models run more than two orders of magnitude faster than the $200\,\text{ms}$ robot control cycle.
+
+\visualnote{Figure 7 — Wire Bytes vs. Firing Rate \& SNN Brain X-Ray}{
+Pair \texttt{v0.8/figures/fig5\_efficiency\_wire.pdf} (showing the 83\,B bit-packed crossover against sparse-index, int8, and fp16 frames) with a screenshot or matplotlib export of the v0.8 \texttt{RobotInspector} Brain X-Ray showing 4-substep Layer 1 + Layer 2 spike rasters and membrane voltage $u_2(t)$ crossing $\theta = 1.0$.
+}
+
+\section{Discussion}
+\label{sec:discussion}
+
+The results highlight three practical findings. First, coupling thermal awareness into the learned policy and link weights cuts robot losses sharply: disabling thermal rotation triples thermal deaths on Momaia ($4.0 \to 12.0$) and multiplies them eightfold in the mine ($1.0 \to 8.5$). Second, decentralized lateral inhibition is essential for spreading robots across branches; without it, multiple scouts crowd the same sector and portal coverage drops by 17 percentage points in v0.8. Third, on standard CPUs, the 4-substep SNN is roughly $2.3\times$ to $3.4\times$ slower than equal-capacity \texttt{GRU-GINE} and \texttt{Dense-GNN} because dense projection layers ($84{,}864$ FP32 MACs per node at degree 4) dominate arithmetic cost. The immediate practical advantage of the spiking representation on current hardware is therefore low-bandwidth 83-byte binary communication rather than CPU runtime speedup, while neuromorphic edge chips could further exploit the $84\%$ spike sparsity.
+
+\section{Conclusions}
+\label{sec:conclusions}
+
+This paper presented NeuroMesh~v0.8, a decentralized spiking graph architecture for fault-tolerant multi-robot tunnel exploration. By combining a parameter-shared 2-layer CT-LIF graph cell, belief-map optimistic A* planning, partition-tolerant task leases, immobilized-robot relay reuse, and a portal charging dock, the system achieves $66.7\%$--$75.0\%$ median casualty recall across two subterranean topologies while reducing thermal robot losses by up to an order of magnitude compared to classical routing baselines.
+
+Several steps remain for future work. All benchmark results reported here were obtained in simulation; physical validation on a 3-robot K-Team Khepera~IV team in a $5\,\text{m} \times 5\,\text{m}$ arena with virtual RF range gating ($R_{\text{comm}} = 1.2\,\text{m}$) is required to measure real WiFi packet loss and odometry drift. Because the Khepera~IV runs embedded Angstr\"om Linux (kernel 2.6.34, ARM Cortex-A8 @ 800\,MHz, GCC 4.3.3), deploying the $27{,}047$-parameter SNN directly onboard will involve exporting the weights to a lightweight pure-C forward pass cross-compiled with \texttt{libkhepera}, or running the ROS~2 Jazzy \texttt{KheperaLocalBrain} node on a companion single-board computer.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs_draft}
+
+\end{document}

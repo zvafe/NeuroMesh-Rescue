@@ -1,0 +1,444 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{nosep, leftmargin=1.15em}
+
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+\setlength{\textfloatsep}{4pt plus 1pt minus 1pt}
+\setlength{\floatsep}{3pt plus 1pt minus 1pt}
+\setlength{\intextsep}{3pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{1pt}
+\setlength{\belowcaptionskip}{1pt}
+
+\begin{document}
+
+\title{Fault-Tolerant Decentralized Task Allocation\\
+{\large via Thermal- and SoC-Gated Stigmergic Spiking Graph Networks\\
+for Post-Fire Tunnel Reconnaissance}}
+
+\author{\IEEEauthorblockN{[TODO: Author Name(s)]}
+\IEEEauthorblockA{Faculty of Automatic Control and Computers\\
+National University of Science and Technology POLITEHNICA Bucharest\\
+Bucharest, Romania\\
+\mbox{[TODO: author@upb.ro]}}}
+
+\maketitle
+
+\begin{abstract}
+Post-fire tunnel reconnaissance couples external heat plumes, debris loss or immobilization, and concrete-occluded short-range radio links. We present \textsc{NeuroMesh}, a decentralized role-arbitration and exfiltration architecture under a three-mode fault taxonomy (\texttt{DEAD}, \texttt{IMMOBILIZED\_RELAY}, \texttt{THERMAL\_DISTRESS}). Each robot runs a shared two-layer continuous-time leaky integrate-and-fire (CT-LIF) spiking graph cell over its one-hop neighborhood. Watchdog liveness leases pair with an analytically integrated, thermal- and battery-gated link weight steered by non-dropped link-layer acknowledged unicast and flood hops that strictly decrease local distance-vector (DV) hop count toward the portal (\texttt{Neuron~0}). Immobilized units mask locomotion, release tasks, and stay active as static relays; portal operator biases travel via local gossip without overriding survival reflexes. Under matched 60\,s demos, 37-epoch BC plus independent on-policy DAgger, identical $80\,^\circ\text{C}\to 65\,^\circ\text{C}$ retreat hysteresis, and \texttt{ttl=16}, true-$120.0\,\text{s}$ CUDA Stage~2 PPO ($5\times 0.1\,\text{s}$ substeps) accepted 2 validation-gated updates (recall $46.5\%\to 55.3\%$, deaths $0.5\to 2.7$). On 30 test seeds (\texttt{9001--9030}) on Tunelul Momaia ($p_{\text{drop}}=0.00/0.10/0.25$), \textsc{NeuroMesh} (Full) hits 66.7\%/65.2\%/56.3\% median recall (4.0/3.5/2.0 deaths), beating \texttt{T-E-AntHocNet} ($p_{\text{Holm}}\le 0.034$, 13.0--14.0 deaths) and \texttt{Dense-GNN} ($p_{\text{Holm}}\le 0.046$) at all rates, \texttt{GRU-GINE} at $0.00/0.25$ ($\le 0.046$), and \texttt{AODV+Greedy} at $0.00/0.10$ ($\le 0.016$). On an unseen branching mine (75.0\%/73.2\%/66.7\%), recall ties \texttt{T-E-AntHocNet}, \texttt{AODV+Greedy}, and \texttt{GRU-GINE} ($p_{\text{Holm}}\ge 0.258$) while deaths fall 5.2--12.5$\times$ (1.0--2.0 vs.\ 10.5--12.5, $p_{\text{Holm}}\le 2.2\times 10^{-5}$). Measured $\bar{S}_{\text{tot}}=0.157$ sits below an illustrative 0.375 bound, while 84,864 FP32 MACs/node ($d=4$), 83\,B payloads (vs.\ 195\,B FP16 2L \texttt{GRU-GINE}), and 2.3--3.4$\times$ ONNX overhead dominate edge cost.
+\end{abstract}
+% source: results/benchmark_summary.csv, results/efficiency_benchmark.json, results/training_history_stage1.json, results/training_history_ppo.json
+
+\begin{IEEEkeywords}
+Multi-robot task allocation, spiking graph neural networks, fault tolerance, subterranean robotics, stigmergic routing, emergency reconnaissance.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Post-fire reconnaissance in bored highway tunnels couples tight cyber-physical failure modes. Our primary arena models \emph{Tunelul Momaia} on Romania's A1 Sibiu--Pite\c{s}ti motorway (Section~4, Tigveni--Curtea de Arge\c{s}): two parallel 1,350\,m bores (\emph{Daniela}, \emph{Alina}) opened in December~2026 with three cross-passages (two pedestrian, one central vehicle gallery) and rules barring vehicles over 7.5\,t and dangerous goods~\cite{cnair2026momaia}. Those rules motivate studying a passenger and electric-vehicle (EV) fire rather than a tanker blaze. Heat plumes, smoke, and spalling~\cite{xu2026tunnelfire,su2026dualtunnel} disable fixed sensors and delay heavy apparatus, so small micro-UGVs from the portal (\texttt{Neuron~0}) must map bores, locate casualties, and \emph{exfiltrate} sightings before heat, rollover, or spalling removes them.
+
+Centralized orchestrators break down because concrete dividers and damaged repeaters limit radio links to short line-of-sight (LOS) hops ($R_{\text{comm}}$). A casualty sighting trapped on an isolated or dead robot gives commanders zero value, making \emph{exfiltrated casualty recall} at \texttt{Neuron~0} within horizon $H_{\max}$ the mission metric.
+
+Prior work handles pieces of this problem in isolation. Decentralized GNN allocators assume reliable messaging without thermal faults~\cite{peng2025graphloc,ratnabala2025magnnet,zhang2025stfrl}. Spiking swarm controllers study milling or independent bidding without inter-robot spiking relay routing~\cite{zhu2024snnswarm,jimenezromero2024emergent,thousif2026deals}. Pheromone and thermal routing optimize forwarding without coupling link state to learned roles~\cite{dicaro2005anthocnet,dholey2022acolbr,erfaniantaghvayi2026antbp,tang2005tara,bouldjadj2020httrp}. Subterranean teams drop beacons or park healthy explorers as relays rather than automatically repurposing immobilized units~\cite{tranzatto2022cerberus,hudson2022csiro,biggie2023marble,abuaisheh2022cara}. Rather than claiming biological plausibility for watchdog timers or pheromone-style weights, we present \textsc{NeuroMesh} as a fault-tolerant systems architecture coupling role arbitration, multi-hop exfiltration routing, and degraded-mode hardware reuse.
+
+Our three contributions are:
+\begin{enumerate}
+    \item \textbf{Fault-Tolerant Spiking Architecture:} A parameter-shared two-layer CT-LIF spiking graph cell integrated with a three-mode fault taxonomy (\texttt{DEAD}, \texttt{IMMOBILIZED\_RELAY}, \texttt{THERMAL\_DISTRESS}), watchdog \emph{liveness lease} attenuation, automated static-relay repurposing, and local-gossip portal \emph{priority biasing}.
+    \item \textbf{Exact Exponential Stigmergic Integrator:} An analytical exponential update replacing forward Euler for \emph{thermal- and SoC-gated link plasticity}, reinforced on non-dropped link-layer acknowledged unicast and flood hops that strictly decrease local DV hop count toward \texttt{Neuron~0}. Error stays $\le 1.07\times 10^{-14}$ up to $\Delta t = 1.0\,\text{s}$.
+    \item \textbf{Iso-Information Evaluation and PoC Contract:} A strictly decentralized 30-seed benchmark (1,980 jobs) with zero oracle leakage, identical $80\,^\circ\text{C}\to 65\,^\circ\text{C}$ retreat hysteresis and \texttt{ttl=16} across decentralized policies, 60\,s demos, independent on-policy DAgger for all three learned models, true-120\,s validation-gated PPO, and uniform fault-recovery tracking. We report null ablations, dense-MAC caveats~\cite{horowitz2014energy,lemaire2022analytical,dampfhoffer2023snn,yan2026energy}, symmetric CPU/ONNX/CUDA latencies, and a \texttt{DATA\_PENDING} 3-robot Khepera~IV contract.
+\end{enumerate}
+
+The paper covers related work (Section~\ref{sec:related}), system model (Section~\ref{sec:model}), architecture and training (Section~\ref{sec:arch}), evaluation (Section~\ref{sec:eval}), limitations (Section~\ref{sec:limitations}), and conclusion (Section~\ref{sec:conclusion}).
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Decentralized MRTA and Spiking or Recurrent GNNs}
+Classical auctions such as CBBA~\cite{choi2009cbba} produce conflict-free assignments on connected graphs without modeling relaying, heating, or post-fault reuse. Learned allocators apply shared GNNs to local graphs~\cite{peng2025graphloc,zhang2025stfrl,ratnabala2025magnnet}. Dynamic spiking GNNs (Dy-SIGN~\cite{yin2024dysign}) and 1-bit encoders (SpikeGCL~\cite{li2024spikegcl}) show compact spikes without robotic control or faults. In robotics, SNNs drive single-robot switching~\cite{liu2021snn}, surrogate-gradient RL~\cite{zanatta2024spikegym}, and swarm foraging~\cite{jimenezromero2024emergent,zhu2024snnswarm}. DeALS~\cite{thousif2026deals} (extending C2ALS~\cite{thousif2026c2als}) assigns perimeter-defense targets with independent per-robot SNNs and external bidding, omitting inter-robot spiking message passing, relaying, thermal/battery limits, and fault reuse. Stateful recurrent GNNs (Graph~GRU~\cite{chen2025graphgru}, GRU-NPPO~\cite{lu2026grunppo}) show continuous memory alone supports decentralized control, motivating equal-capacity \texttt{GRU-GINE} and stateless \texttt{Dense-GNN} baselines.
+
+\subsection{Bio-Inspired and Thermal-Aware Multi-Hop Routing}
+MANET pheromone routing spans AntHocNet~\cite{dicaro2005anthocnet}, AntOR~\cite{canas2017antor}, ACOLBR~\cite{dholey2022acolbr}, and Ant Backpressure~\cite{erfaniantaghvayi2026antbp}. WBAN thermal-energy routing (TARA~\cite{tang2005tara}, HTTRP~\cite{bouldjadj2020httrp}) avoids hot or depleted nodes, and Eco-SNNRFD~\cite{narasimhan2025ecosnnrfd} combines spiking heuristics with river-formation dynamics for aerial routing. Our link law mirrors variable-evaporation pheromone routing and WBAN gating rather than Hebbian plasticity, differs by modeling external fire plumes on mobile UGVs instead of RF/SAR self-heating, and feeds $w_{ij}(t)$ directly into the GINE edge tensor.
+
+\subsection{Subterranean Relays, Fault Reuse, and Supervision}
+DARPA SubT teams relayed via drop-off beacons (CERBERUS~\cite{tranzatto2022cerberus}, CSIRO Data61~\cite{hudson2022csiro}, MARBLE~\cite{biggie2023marble}) or healthy parked relays~\cite{feoflushing2016ssrr,dahachinanon2023sparse,abuaisheh2022cara}. Fault-isolated neuromorphic response has also addressed humanoid consensus~\cite{kumar2026authority}. Automatically converting immobilized explorers into static repeaters while releasing their tasks remains underexplored. Intermittent operator guidance follows iHERO~\cite{tian2024ihero} and flexible supervised autonomy~\cite{biggie2023marble}; \textsc{NeuroMesh} propagates edits via local gossip without overriding survival reflexes.
+
+\subsection{Hardware-Aware SNN Efficiency}
+Horowitz~\cite{horowitz2014energy} established that 45\,nm data movement dominates arithmetic (0.9\,pJ FP32 add vs.\ 4.6\,pJ FMA, ratio $\approx 0.20$). Lemaire et al.~\cite{lemaire2022analytical} add memory-access costs, Dampfhoffer et al.~\cite{dampfhoffer2023snn} show memory exceeds 95\% of edge energy, and Yan et al.~\cite{yan2026energy} formalize sparsity thresholds. Wireless split computing~\cite{wu2025split} motivates compact discrete packets. We therefore report arithmetic bounds alongside dense FP32 MACs, framed wire bytes, and symmetric CPU/ONNX/CUDA latencies.
+
+\section{System Model and Three-Mode Fault Taxonomy}
+\label{sec:model}
+
+\subsection{Confined-Space Topology and Decentralized State}
+Let $\mathcal{V}(t) = \{0, 1, \dots, N\}$ denote live nodes, with portal \texttt{Neuron~0} pinned at $i=0$ and mobile UGVs $i \in \{1, \dots, N\}$. The primary map is a $1{:}11.25$ (nominally $1{:}10$) scaled twin-bore Tunelul Momaia ($120\,\text{m}\times 26\,\text{m}$, $0.5\,\text{m}$/cell): two $8\,\text{m}$ bores divided by a $6\,\text{m}$ wall, linked by cross-passages at $x=30$ ($4\,\text{m}$), $60$ ($6\,\text{m}$), and $90\,\text{m}$ ($4\,\text{m}$), portal at $(2.0, 13.0)\,\text{m}$. % source: configs/momaia_tunnel.yaml:5-33
+Zero-shot testing uses an unseen branching mine ($100\,\text{m}\times 50\,\text{m}$, portal $(2.5, 25.0)\,\text{m}$) with six $6\,\text{m}$ galleries and dead-end bulkheads. % source: configs/branching_mine.yaml:5-44
+Each robot updates a private grid from a wall-occluded cone ($r_{\text{fov}} = 6.0\,\text{m}$, $110^\circ$, $19$ rays); confirming a casualty requires $1.0\,\text{s}$ unobstructed LOS dwell. % source: configs/momaia_tunnel.yaml:41-45
+Portal state updates only via RF-routed \texttt{MAP\_PATCH} and \texttt{CASUALTY\_REPORT} packets. A robot marks a sighting exfiltrated only after a routed \texttt{CASUALTY\_ACK} returns from \texttt{Neuron~0}, with a $2.0\,\text{s}$ per-(robot, casualty) retransmission cooldown. % source: neuromesh/core/mesh_plasticity.py:51,177-185,733-745
+
+\subsection{Line-of-Sight RF Mesh, Loss, and Distance-Vector Routing}
+A bidirectional link $(i,j)$ exists when $\|\mathbf{q}_i(t) - \mathbf{q}_j(t)\|_2 \le R_{\text{comm}}$ ($18.0\,\text{m}$ in sim; Section~\ref{sec:khepera} sets the lab gate) and $\overline{\mathbf{q}_i\mathbf{q}_j}$ clears walls. % source: configs/momaia_tunnel.yaml:36-37
+Every hop fails independently with probability $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$ on \emph{both} data and heartbeats. Nodes run split-horizon, 12-hop-capped local \texttt{distance\_vector} tables updated by 1-hop exchanges (no global BFS/Dijkstra), with step cost $1/\max(w_{ij}, 0.05)$ (or $1.0$ if fixed). % source: neuromesh/core/mesh_plasticity.py:24,50,233-321
+
+\subsection{Thermal Field, ODE, and Three-Mode Fault Taxonomy}
+Two to three fires (mostly Tube~A in Momaia; 45\% secondary-gallery probability in the mine) create a Gaussian plume capped at $T_{\text{core}} = 180\,^\circ\text{C}$ over $T_{\text{amb}} = 25\,^\circ\text{C}$ ($175\,^\circ\text{C}, 22\,^\circ\text{C}$ in the mine), growing via $g(t) = 1 + 0.0025\,t$ with width $\sigma_0\sqrt{g(t)}$ and wall attenuation $\kappa_{\text{wall}} = 0.2$:
+\begin{multline}
+\label{eq:fire_field}
+T_{\text{env}}(\mathbf{q}, t) = \min\!\Bigl(T_{\text{core}},\; T_{\text{amb}} +\\
+\sum_{f} a_f(\mathbf{q})\, T_f^{\text{pk}}(t)\, e^{-\frac{1}{2}\!\left[\frac{(x-x_f)^2}{\sigma_{x,f}^2 g(t)} + \frac{(y-y_f)^2}{\sigma_{y,f}^2 g(t)}\right]}\Bigr),
+\end{multline}
+where $T_f^{\text{pk}}(t) = \min(T_{\text{core}} - T_{\text{amb}},\; T_{f,0}\,g(t))$ and $T_{f,0} \sim \mathcal{U}(0.65, 0.90)(T_{\text{core}} - T_{\text{amb}})$. Wall occlusion $a_f(\mathbf{q}) \in \{1.0, 0.2\}$ uses \emph{exact Bresenham LOS} in both the robot thermal ODE and Fig.~\ref{fig:topologies} (a 24-sample ray-marching helper serves only UI previews). % source: configs/momaia_tunnel.yaml:57-75, neuromesh/sim/hazards.py:111-117,169,186,205, scripts/generate_all_figures.py:163-187
+
+Chassis temperature $T_i(t)$ integrates analytically per step:
+\begin{equation}
+\label{eq:thermal_ode}
+\frac{dT_i}{dt} = \frac{T_{\text{env}}(\mathbf{q}_i, t) - T_i}{\tau_{\text{heat}}} + P_{\text{drive}} \|\mathbf{v}_i(t)\|_2,
+\end{equation}
+with $\tau_{\text{heat}} = 12.0\,\text{s}$ and $P_{\text{drive}} = 0.5\,^\circ\text{C}\cdot\text{m}^{-1}$ ($12\,^\circ\text{C}$ equilibrium rise at $2.0\,\text{m/s}$, well below $T_{\text{safe}} = 65\,^\circ\text{C}$). % source: neuromesh/sim/hazards.py:225-232
+Battery $\text{SoC}_i(t)\in[0,1]$ drains at $5\times 10^{-4}\,\text{s}^{-1} + 8\times 10^{-4}\,\text{m}^{-1}$; $\text{SoC}_i=0$ triggers shutdown (\texttt{DEAD}). % source: neuromesh/sim/sim_backend.py:273-278
+
+Three fault modes govern availability:
+\begin{enumerate}
+    \item \textbf{\texttt{THERMAL\_DISTRESS}:} Above $T_{\text{safe}} = 65\,^\circ\text{C}$, link decay grows quadratically and distress ramps linearly to $1.0$ at $T_{\text{lethal}} = 95\,^\circ\text{C}$. Reaching $80\,^\circ\text{C}$ latches a hard \texttt{RETREAT} reflex until $T_i < 65\,^\circ\text{C}$ across \emph{all} decentralized policies and baselines; $95\,^\circ\text{C}$ causes burnout (\texttt{DEAD}).
+    \item \textbf{\texttt{DEAD}:} Spalling strikes at Poisson rate $\lambda_{\text{hit}} = 10^{-4} + 4\times 10^{-5}\max(0, T_{\text{env}} - T_{\text{amb}})\,\text{s}^{-1}$ (step probability $1 - e^{-\lambda_{\text{hit}}\Delta t}$). Burnout, spalling, or $\text{SoC}=0$ silence the node.
+    \item \textbf{\texttt{IMMOBILIZED\_RELAY}:} In 3--5 rubble zones/tunnel (4--6/mine), rollover occurs at $0.015\,\text{s}^{-1}$, zeroing motion, releasing tasks, and emitting a 2-hop \texttt{SOS\_STATIC\_RELAY} while keeping the radio active. % source: neuromesh/core/mesh_plasticity.py:218-231
+\end{enumerate}
+
+\subsection{Continuous-Time Liveness Lease Attenuation}
+As standard MANET watchdogs, neighbor lease $L_{ij}(t_n) \in [0,1]$ updates over arbitrary intervals $\Delta t_n$:
+\begin{equation}
+\label{eq:liveness}
+L_{ij}(t_n) =
+\begin{cases}
+1.0, & \text{hb from } j \text{ in } (t_{n-1}, t_n],\\
+L_{ij}(t_{n-1}) e^{-\Delta t_n/\tau_{\text{hb}}}, & \text{otherwise},
+\end{cases}
+\end{equation}
+with $\tau_{\text{hb}} = 1.5\,\text{s}$ and $\theta_{\text{dead}} = 0.25$ (timeout $\approx 2.08\,\text{s}$). Pruning orphans peer tasks and floods a 2-hop \texttt{PEER\_LOST} packet locally. % source: neuromesh/core/mesh_plasticity.py:335-384
+
+\section{Architecture and Two-Stage CTDE Training}
+\label{sec:arch}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.76\textwidth]{figures/fig1_architecture.pdf}
+\caption{End-to-end \textsc{NeuroMesh} design. (a) Per-robot shared CT-LIF spiking GNN cell consuming local state, belief-map frontiers, and 1-hop edge features ($w_{ij}, L_{ij}$), with $K_{\text{sub}}=4$ inner substeps ($k=0,\dots,3$), feedback $\mathbf{s}_j^{(2)}[k-1]$ ($\mathbf{s}^{(2)}[-1]=\mathbf{0}$), soft-reset carry across epochs, and 1-hop lateral inhibition on \texttt{SCOUT} claims. (b) Three-mode fault state machine showing \texttt{IMMOBILIZED\_RELAY} conversion and 2-hop \texttt{SOS\_STATIC\_RELAY}.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Exact Thermal- and SoC-Gated Stigmergic Link Plasticity}
+Edge weights $w_{ij}(t) \in [0.1, 3.0]$ start at $1.0$. Node $i$ computes decay:
+\begin{equation}
+\label{eq:lambda_eff}
+\lambda_i = \lambda_0\!\left[1 + \alpha_T \max(0, \hat{T}_i - \hat{T}_{\text{safe}})^2 + \alpha_B (1 - \text{SoC}_i)\right],
+\end{equation}
+with $\hat{T}_i = (T_i - T_{\text{amb}})/(T_{\text{lethal}} - T_{\text{amb}})$, $\hat{T}_{\text{safe}} = (T_{\text{safe}} - T_{\text{amb}})/(T_{\text{lethal}} - T_{\text{amb}})$, $\lambda_0 = 0.04\,\text{s}^{-1}$, $\alpha_T = 25.0$, and $\alpha_B = 2.0$. % source: neuromesh/core/mesh_plasticity.py:37-42,187-196
+Default \texttt{symmetric\_max} uses $\lambda_{\text{eff}} = \max(\lambda_i, \lambda_j)$, ablated against \texttt{downstream\_to} (endpoint closer to \texttt{Neuron~0}).
+
+Reinforcement $\dot{\Phi}_{ij}$ counts non-dropped \emph{link-layer} (single-hop) acknowledged unicast and flood hops that strictly decrease local DV hop count toward \texttt{Neuron~0}, not end-to-end portal ACKs. % source: neuromesh/core/mesh_plasticity.py:615,709,772
+Under piecewise-constant $\dot{\Phi}_{ij}$ and $\lambda_{\text{eff}}$, $\dot{w}_{ij} = \eta_w \dot{\Phi}_{ij} - \lambda_{\text{eff}} w_{ij}$ ($\eta_w = 0.15$) integrates exactly (clipped to $[0.1, 3.0]$):
+\begin{equation}
+\label{eq:exact_integrator}
+w_{ij}(t_n) =
+\begin{cases}
+w_{ij}(t_{n-1}) e^{-\lambda_{\text{eff}}\Delta t_n} + \dfrac{\eta_w \dot{\Phi}_{ij}}{\lambda_{\text{eff}}}\phi_n, & \lambda_{\text{eff}} \ge 10^{-9},\\[4pt]
+w_{ij}(t_{n-1}) + \eta_w \dot{\Phi}_{ij}\Delta t_n, & \lambda_{\text{eff}} < 10^{-9},
+\end{cases}
+\end{equation}
+with $\phi_n = -\mathrm{expm1}(-\lambda_{\text{eff}}\Delta t_n)$. % source: neuromesh/core/mesh_plasticity.py:36,416-434
+Invariance holds strictly for $w_{ij}(t)$ and inter-epoch membrane decay; inner LIF substeps use fixed leak $\beta = 0.85$.
+
+\subsection{Two-Layer CT-LIF Spiking Graph Cell}
+Node features $\mathbf{x}_i \in \mathbb{R}^{12}$ (pose, $\sin/\cos$ heading, normalized $T_i$, $\dot{T}_i$, $\text{SoC}_i$, mobility, unexfiltrated count, DV hops, frontiers, operator bias) and directed edge features $\mathbf{e}_{ji} \in \mathbb{R}^6$ (distance, $w_{ij}/w_{\max}$, $L_{ij}$, sender distress, hops, mobility) feed the shared cell. % source: neuromesh/core/snn_cell.py:16-17,301-342
+Membranes first decay via $\mathbf{u}_i^{(\ell)} \leftarrow \mathbf{u}_i^{(\ell)} e^{-\Delta t / \tau_m}$ ($\tau_m = 5.0\,\text{s}$), and a ReLU MLP encodes $\mathbf{x}_i$ to $\mathbf{x}_i^{\text{enc}} \in \mathbb{R}^{64}$. Each epoch runs $K_{\text{sub}} = 4$ inner substeps ($k=0,\dots,3$, distinct from epoch index $n$) with $\mathbf{s}_i^{(2)}[-1] = \mathbf{0}$ and soft-reset carry:
+\begin{align}
+\mathbf{h}_i^{(1)}[k] &= \mathrm{GINE}_1\!\bigl(\mathbf{s}^{(2)}[k-1], \mathcal{E}, \mathbf{e}\bigr)_i, \nonumber\\
+\mathbf{u}_i^{(1)}[k] &= \beta \mathbf{u}_i^{(1)}[k-1] + \mathbf{x}_i^{\text{enc}} + \mathbf{h}_i^{(1)}[k], \nonumber\\
+\mathbf{s}_i^{(1)}[k] &= \Theta\!\bigl(\mathbf{u}_i^{(1)}[k] - \theta_m\bigr),\; \mathbf{u}_i^{(1)}[k] \leftarrow \mathbf{u}_i^{(1)}[k] - \theta_m \mathbf{s}_i^{(1)}[k], \label{eq:ctliff1}\\
+\mathbf{h}_i^{(2)}[k] &= \mathrm{GINE}_2\!\bigl(\mathbf{s}^{(1)}[k], \mathcal{E}, \mathbf{e}\bigr)_i, \nonumber\\
+\mathbf{u}_i^{(2)}[k] &= \beta \mathbf{u}_i^{(2)}[k-1] + \mathbf{x}_i^{\text{enc}} + \mathbf{h}_i^{(2)}[k], \nonumber\\
+\mathbf{s}_i^{(2)}[k] &= \Theta\!\bigl(\mathbf{u}_i^{(2)}[k] - \theta_m\bigr),\; \mathbf{u}_i^{(2)}[k] \leftarrow \mathbf{u}_i^{(2)}[k] - \theta_m \mathbf{s}_i^{(2)}[k], \label{eq:ctliff2}
+\end{align}
+with $\beta = 0.85$ and $\theta_m = 1.0$. % source: configs/train_default.yaml:5-10, neuromesh/core/snn_cell.py:162-192
+Because $\mathbf{s}^{(2)}[-1] = \mathbf{0}$, only 3 of 4 substeps inject Layer~2 feedback into $\mathrm{GINE}_1$. Dense incidence multiplication enables exact ONNX opset~17 export. Surrogate gradients use ATan ($\alpha_{\text{atan}} = 2.0$):
+\begin{equation}
+\label{eq:atan}
+\frac{\partial \Theta(z)}{\partial z} \approx \frac{\alpha_{\text{atan}}}{2\bigl(1 + (\frac{\pi}{2}\alpha_{\text{atan}} z)^2\bigr)}.
+\end{equation}
+A $64\to 32\to 4$ MLP maps $\bar{\mathbf{s}}_i^{(2)} = \frac{1}{K_{\text{sub}}}\sum_k \mathbf{s}_i^{(2)}[k]$ to logits over \{\texttt{SCOUT}, \texttt{RELAY}, \texttt{MULE}, \texttt{RETREAT}\} (Fig.~\ref{fig:arch}).
+
+\subsection{Decentralized Execution, Lateral Inhibition, and Gossip}
+A decentralized executor maps roles to local A* waypoints without reading ground-truth casualties or the portal map: \texttt{RETREAT} heads to the portal vestibule ($80\,^\circ\text{C}\to 65\,^\circ\text{C}$ hysteresis), \texttt{MULE} approaches the lowest-hop neighbor while carrying unexfiltrated sightings, \texttt{RELAY} bridges portal-facing and farthest/weakest peers, and \texttt{SCOUT} picks unknown frontiers or gossiped hotspots/orphans in $8\,\text{m}\times 8\,\text{m}$ sectors. % source: neuromesh/sim/decentralized_executor.py:25-393
+1-hop lateral inhibition resolves colliding \texttt{SCOUT} sector bids (never inhibiting \texttt{RETREAT}/\texttt{MULE}). Portal edits (\texttt{OPERATOR\_HOTSPOT} $I_{\text{ext}}=+2.5$, \texttt{TASK\_PRIORITY} $\in[-1,+2]$) flood with \texttt{ttl=16} under $p_{\text{drop}}$. % source: neuromesh/core/neuromodulator.py:22-91
+
+\subsection{Two-Stage CTDE Training Pipeline}
+\textbf{Stage~1 (BC + Independent On-Policy DAgger):} Thirty base episodes (seeds \texttt{1000--1029}, fleet 10--20, $\Delta t=0.5\,\text{s}$, horizon $60.0\,\text{s}$, $120$ steps, $p_{\text{drop}}=0.05$) record pre-step observations under active routing. % source: results/training_history_stage1.json:6-40
+All three models train 25 BC epochs ($\text{lr}=5\times 10^{-4}$) plus 2 rounds of \emph{independent on-policy DAgger} (3 rollouts/round per model on seeds \texttt{1030--1035}, $N=14$, $\text{lr}\times 0.5$, 6 epochs/round; 37 total epochs, 36 episodes) with detached chunk-16 BPTT. Stage~1 ran on CPU because unbatched $N\approx 15$ graphs are launch-bound on GPU (2.4--2.8$\times$ slower on CUDA across $N=8\text{--}20$, peaking at 3.2$\times$ only for $N=1$ \texttt{Dense-GNN}; Table~\ref{tab:efficiency}). \textsc{NeuroMesh} minimizes cross-entropy plus a pure quadratic Layer~1+2 homeostatic MSE penalty targeting $S^*=0.15$ (no $\ell_1$ term):
+\begin{equation}
+\label{eq:homeo_loss}
+\mathcal{L}_{\text{S1}} = \mathcal{L}_{\text{CE}} + \lambda_h\!\left[(\bar{S}_{\text{tot}} - S^*)^2 + 0.25(\bar{S}_2 - S^*)^2\right],
+\end{equation}
+with $\lambda_h = 4.0$ and $\bar{S}_{\text{tot}} = 0.5(\bar{S}_1 + \bar{S}_2)$. % source: results/training_history_stage1.json:17-40
+
+\textbf{Stage~2 (Semi-MDP PPO with Monotone Gating):} A global-graph \texttt{CentralizedCritic} (discarded at deployment) trains the actor over a true $H=120.0\,\text{s}$ physics horizon ($240$ epochs at $\Delta t = 0.5\,\text{s}$, asserted $5\times 0.1\,\text{s}$ substeps matching Stage~1) with no spike penalty:
+\begin{multline}
+\label{eq:reward}
+R_n = 50\Delta E_n + 10\Delta D_n + 0.2\Delta A_n + 5 R^{\text{roll}}_n\\
+- 30 M_n - 1.5 P_n \Delta t_n - 0.05 \ell_n,
+\end{multline}
+matching \texttt{train\_ctde\_ppo.py}: $\Delta E_n$ exfiltrations, $\Delta D_n$ discoveries, $\Delta A_n$ portal area ($\text{m}^2$), $M_n$ burnouts, $\ell_n$ total fleet distance (m), $P_n$ \emph{all} discovered-but-unexfiltrated casualties (connected or partitioned), and $R^{\text{roll}}_n$ \texttt{RUBBLE\_ROLLOVER} events (an unintended proxy for rollover-to-relay activation, flagged for cleanup). % source: neuromesh/training/train_ctde_ppo.py:195,205-208,284,341-350,435-469, results/training_history_ppo.json:105-111
+Updates replay detached per-step membranes (no chunk BPTT) using mean log-prob across mobile robots, time-aware GAE ($\gamma_n = e^{-0.015\Delta t_n}$, $\lambda_{\text{GAE}} = 0.95$), clipped PPO ($\epsilon=0.2$), and Schulman $k_3$ KL early stopping ($0.03$), gated on seeds \texttt{2000--2009} requiring higher recall (or equal recall, fewer deaths). % source: neuromesh/training/train_ctde_ppo.py:74-139,505-535
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[t]{0.485\textwidth}
+  \centering
+  \includegraphics[width=0.87\linewidth]{figures/fig2_topologies.pdf}
+  \caption{Snapshots ($t=120\,\text{s}$, seed \texttt{9001}, \textsc{NeuroMesh}): exact Bresenham-LOS thermal plumes ($\kappa_{\text{wall}}=0.2$, colorbar extended past $140\,^\circ\text{C}$), rubble, live RF edges, and faults. (a) Tunelul Momaia (3 \texttt{DEAD}). (b) Unseen Branching Mine (1 \texttt{DEAD}; no rollover occurred by $t=120\,\text{s}$).}
+  \label{fig:topologies}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\textwidth}
+  \centering
+  \includegraphics[width=0.87\linewidth]{figures/fig3_benchmark_pdrop.pdf}
+  \caption{30-seed (\texttt{9001--9030}) medians and bootstrapped 95\% CIs (10,000 resamples, x-dodged) across $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$. Top: exfiltrated recall. Bottom: thermal deaths. With 60\,s independent DAgger, \texttt{Dense-GNN} recovers to 52.8--70.7\%.}
+  \label{fig:benchmark}
+\end{minipage}
+\end{figure*}
+
+\subsection{Protocol, Fair Baselines, and Training Outcome}
+Evaluations run 30 disjoint seeds (\texttt{9001--9030}), $N=16$, $H_{\max}=240\,\text{s}$, $\Delta t=0.2\,\text{s}$, and $p_{\text{drop}} \in \{0.0, 0.10, 0.25\}$ on data and heartbeats (11 variants, 1,980 jobs, 10,000 bootstrap CIs, two-sided paired Wilcoxon with Holm--Bonferroni correction and rank-biserial $r$). % source: results/run_metadata.json:1-61
+Forwarding Gini over per-robot packet counts $c_i$ is $\text{Gini} = \frac{2\sum_{i=1}^N i\,c_{(i)}}{N\sum_i c_i} - \frac{N+1}{N}$ (sorted $c_{(1)}\le\dots\le c_{(N)}$). % source: neuromesh/core/mesh_plasticity.py:784-795
+Figure~\ref{fig:topologies} shows exact Bresenham LOS plumes. Baselines are: \texttt{GRU-GINE} ($h=44$, 24,542 params, $-0.81\%$ vs.\ SNN role policy 24,742, SiLU); stateless \texttt{Dense-GNN} (24,742, SiLU); \texttt{T-E-AntHocNet} (constant $\lambda_0$); \texttt{AODV+Greedy} (DV, seeded RNG, 1-hop deconfliction); and \texttt{Global Oracle} (UB). Every decentralized policy shares the \emph{identical} $80\,^\circ\text{C}\to 65\,^\circ\text{C}$ retreat hysteresis latch, \texttt{ttl=16} packet lifetime, $2.0\,\text{s}$ ACK cooldown, and static-relay rule. \texttt{NeuroMeshSNNCell} keeps an unused \texttt{task\_head} (2,305 params; total 27,047). % source: neuromesh/baselines/te_anthocnet.py:169,184, results/run_metadata.json:49-52
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\columnwidth]{figures/fig6_training_curves.pdf}
+\caption{Training curves: (a) 37-epoch BC + independent DAgger (60\,s) role accuracy; (b) Layer~1/2/total firing rates vs.\ $S^*=0.15$; (c) Stage~2 PPO val recall (seeds \texttt{2000--2009}, true $H=120.0\,\text{s}$), 2 accepted updates.}
+\label{fig:training}
+\end{figure}
+
+In Fig.~\ref{fig:training}, 37 Stage~1 epochs (579.5\,s CPU) reach 93.4\% teacher accuracy for \textsc{NeuroMesh} ($\bar{S}_1=0.130$, $\bar{S}_2=0.166$, $\bar{S}_{\text{tot}}=0.148$), 93.8\% for \texttt{GRU-GINE}, and 95.9\% for \texttt{Dense-GNN}. % source: results/training_history_stage1.json:44-56
+Stage~2 PPO (6 iters, 296.0\,s on RTX~5060~Ti CUDA, asserted $5\times 0.1\,\text{s}$ substeps, \texttt{actual\_physics\_s=120.0}) hit KL early stopping every iter and accepted \textbf{2 updates} (iters~1, 2): val recall rose $46.5\%\to 55.3\%$ (cov.\ $50.6\%\to 55.2\%$), with val deaths rising $0.5\to 2.7$; iters~3--6 were rejected (deaths 1.8--5.6, recall 46.6--53.6\%). % source: results/training_history_ppo.json:2-116
+
+\subsection{Main 30-Seed and Zero-Shot Results}
+
+\begin{table*}[t]
+\centering
+\caption{Main 30-Seed Benchmark (\texttt{9001--9030}, $N=16$, $H_{\max}=240\,\text{s}$): Median [IQR], Bootstrapped 95\% CI, $p_{\text{Holm}}$, and Rank-Biserial $r$ vs.\ \textsc{NeuroMesh} (Full). Exact half-to-even rounding; bold marks max non-oracle median recall (ties bolded).}
+\label{tab:main_bench}
+% source: results/benchmark_summary.csv
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\renewcommand{\arraystretch}{0.83}
+\begin{tabular}{llccccccc}
+\toprule
+Map / $p_{\text{drop}}$ & Method & Exfil.\ Recall (\%) & 95\% CI (\%) & Cov.\ (\%) & Deaths [IQR] & Gini & $p_{\text{Holm}}$ (Rec.) & $r$ (Rec.) \\
+\midrule
+Momaia / $0.00$ & \textbf{\textsc{NeuroMesh} (Full)} & \textbf{66.7} [22.9] & [61.0, 77.8] & 59.0 & 4.0 [4.5] & 0.38 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 55.1 [24.7] & [44.4, 63.1] & 51.7 & 0.0 [1.8] & 0.34 & 0.0011 & 0.93 \\
+ & \texttt{GRU-GINE} (24.5k) & 63.6 [25.0] & [52.8, 71.4] & 50.1 & 2.0 [3.8] & 0.38 & 0.0206 & 0.88 \\
+ & \texttt{Dense-GNN} (24.7k) & 65.2 [24.4] & [52.3, 71.4] & 52.5 & 3.0 [3.8] & 0.37 & 0.0061 & 0.92 \\
+ & \texttt{T-E-AntHocNet} & 50.0 [32.6] & [39.0, 62.5] & 45.3 & 14.0 [3.0] & 0.35 & 0.0023 & 0.95 \\
+ & \texttt{AODV+Greedy} & 52.3 [31.5] & [42.3, 58.6] & 45.0 & 13.0 [2.0] & 0.36 & 0.0016 & 0.94 \\
+ & \texttt{Global Oracle} (UB) & 100.0 [14.3] & [88.2, 100.0] & 89.0 & 3.0 [3.0] & 0.00 & $3.6\!\times\!10^{-4}$ & $-$1.00 \\
+\midrule
+Momaia / $0.10$ & \textbf{\textsc{NeuroMesh} (Full)} & \textbf{65.2} [27.1] & [55.1, 73.9] & 56.3 & 3.5 [3.8] & 0.36 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 54.5 [32.7] & [35.4, 56.3] & 47.1 & 0.0 [1.0] & 0.37 & $4.7\!\times\!10^{-4}$ & 1.00 \\
+ & \texttt{GRU-GINE} (24.5k) & 60.4 [24.1] & [54.5, 68.3] & 49.7 & 2.0 [2.8] & 0.32 & 0.3421 & 0.45 \\
+ & \texttt{Dense-GNN} (24.7k) & 55.6 [38.7] & [43.6, 69.0] & 50.2 & 2.0 [4.0] & 0.30 & 0.0158 & 0.82 \\
+ & \texttt{T-E-AntHocNet} & 50.0 [33.6] & [34.8, 57.1] & 43.7 & 13.0 [3.5] & 0.29 & 0.0041 & 0.88 \\
+ & \texttt{AODV+Greedy} & 50.0 [31.5] & [42.9, 58.6] & 42.2 & 14.0 [2.0] & 0.30 & 0.0158 & 0.83 \\
+\midrule
+Momaia / $0.25$ & \textbf{\textsc{NeuroMesh} (Full)} & \textbf{56.3} [25.2] & [50.0, 65.2] & 47.3 & 2.0 [2.5] & 0.32 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 47.2 [36.3] & [31.0, 55.1] & 41.7 & 0.0 [1.0] & 0.30 & 0.0023 & 1.00 \\
+ & \texttt{GRU-GINE} (24.5k) & 55.1 [28.7] & [43.7, 63.1] & 43.0 & 1.0 [2.0] & 0.28 & 0.0456 & 0.73 \\
+ & \texttt{Dense-GNN} (24.7k) & 52.8 [32.3] & [43.1, 63.6] & 44.0 & 1.0 [3.0] & 0.24 & 0.0456 & 0.79 \\
+ & \texttt{T-E-AntHocNet} & 50.0 [36.9] & [34.8, 56.3] & 38.4 & 14.0 [2.8] & 0.28 & 0.0335 & 0.76 \\
+ & \texttt{AODV+Greedy} & 50.0 [29.2] & [39.6, 58.6] & 40.2 & 14.0 [2.8] & 0.27 & 0.1061 & 0.52 \\
+\midrule
+Mine / $0.00$ & \textbf{\textsc{NeuroMesh} (Full)} & \textbf{75.0} [22.7] & [68.3, 84.5] & 52.1 & 1.0 [3.5] & 0.33 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 50.0 [22.3] & [44.2, 58.3] & 43.8 & 0.0 [0.0] & 0.31 & $5.0\!\times\!10^{-5}$ & 1.00 \\
+ & \texttt{GRU-GINE} (24.5k) & 71.4 [31.0] & [64.6, 85.7] & 49.8 & 1.0 [3.0] & 0.26 & 1.0000 & 0.16 \\
+ & \texttt{Dense-GNN} (24.7k) & 70.7 [18.8] & [60.0, 75.0] & 52.6 & 1.0 [2.0] & 0.29 & 0.1066 & 0.62 \\
+ & \texttt{T-E-AntHocNet} & 72.5 [19.0] & [66.7, 85.7] & 54.6 & 12.5 [5.5] & 0.34 & 1.0000 & 0.18 \\
+ & \texttt{AODV+Greedy} & 73.2 [26.1] & [66.7, 84.5] & 52.7 & 12.0 [4.5] & 0.34 & 0.7967 & 0.40 \\
+ & \texttt{Global Oracle} (UB) & 100.0 [0.0] & [100.0, 100.0] & 82.9 & 1.0 [1.8] & 0.00 & $9.7\!\times\!10^{-5}$ & $-$1.00 \\
+\midrule
+Mine / $0.10$ & \textbf{\textsc{NeuroMesh} (Full)} & \textbf{73.2} [27.3] & [64.6, 83.3] & 45.5 & 2.0 [2.8] & 0.31 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 57.7 [24.5] & [50.0, 66.7] & 41.4 & 0.0 [1.0] & 0.29 & 0.0011 & 0.87 \\
+ & \texttt{GRU-GINE} (24.5k) & 70.7 [24.5] & [65.2, 78.4] & 45.3 & 1.5 [3.0] & 0.27 & 1.0000 & 0.25 \\
+ & \texttt{Dense-GNN} (24.7k) & 69.0 [32.2] & [56.3, 80.9] & 47.1 & 1.0 [2.8] & 0.29 & 0.0449 & 0.73 \\
+ & \texttt{T-E-AntHocNet} & \textbf{73.2} [27.4] & [59.2, 83.3] & 49.5 & 10.5 [4.8] & 0.31 & 1.0000 & $-$0.04 \\
+ & \texttt{AODV+Greedy} & 66.7 [26.4] & [63.1, 82.9] & 50.1 & 12.0 [5.5] & 0.31 & 1.0000 & 0.16 \\
+\midrule
+Mine / $0.25$ & \textbf{\textsc{NeuroMesh} (Full)} & 66.7 [27.8] & [57.7, 75.0] & 39.1 & 1.0 [3.8] & 0.25 & --- & --- \\
+ & \textsc{NeuroMesh} (BC+DAgger) & 50.0 [25.0] & [40.8, 58.3] & 31.7 & 0.0 [0.0] & 0.27 & 0.0036 & 0.90 \\
+ & \texttt{GRU-GINE} (24.5k) & 65.2 [17.6] & [58.3, 71.4] & 38.3 & 1.0 [1.0] & 0.21 & 1.0000 & $-$0.20 \\
+ & \texttt{Dense-GNN} (24.7k) & 66.7 [16.6] & [61.2, 71.4] & 38.5 & 1.0 [2.0] & 0.25 & 1.0000 & 0.11 \\
+ & \texttt{T-E-AntHocNet} & \textbf{70.7} [24.6] & [58.3, 80.0] & 40.4 & 11.0 [7.2] & 0.27 & 0.2583 & $-$0.52 \\
+ & \texttt{AODV+Greedy} & 68.3 [31.4] & [56.9, 75.0] & 40.4 & 11.0 [4.8] & 0.26 & 0.2583 & $-$0.51 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:main_bench} and Fig.~\ref{fig:benchmark} show \textsc{NeuroMesh} (Full) reaching 66.7\%, 65.2\%, and 56.3\% median recall on Momaia across $p_{\text{drop}}\in\{0.00,0.10,0.25\}$ (4.0, 3.5, and 2.0 deaths). It beats BC+DAgger on all six map/$p_{\text{drop}}$ blocks (+9.1 to +25.0\,pp, $p_{\text{Holm}}\le 0.0036$), \texttt{T-E-AntHocNet} (\texttt{ttl=16}) at all three Momaia loss rates ($p_{\text{Holm}}\le 0.034$), \texttt{Dense-GNN} at all three ($p_{\text{Holm}}\le 0.046$), \texttt{GRU-GINE} at $0.00$ ($0.021$) and $0.25$ ($0.046$; non-significant at $0.10$, $0.342$), and \texttt{AODV+Greedy} at $0.00$ ($0.0016$) and $0.10$ ($0.016$; non-significant at $0.25$, $0.106$). Even with matched $80\,^\circ\text{C}\to 65\,^\circ\text{C}$ hysteresis and \texttt{ttl=16}, classical baselines suffer 13.0--14.0 deaths on Momaia ($p_{\text{Holm}}\le 1.7\times 10^{-5}$). Inside a $180\,^\circ\text{C}$ core plume, Eq.~\eqref{eq:thermal_ode} yields $\frac{dT}{dt}\approx (180-80)/12 + 0.5\times 2.0 \approx 9.3\,^\circ\text{C/s}$ at $80\,^\circ\text{C}$, causing burnout in $\approx 1.6\,\text{s}$ ($\approx 1.73\,\text{s}$ exact ODE, $3.4\,\text{m}$); reactive hysteresis alone cannot save robots entering the plume, whereas learned policies observe $(T_i,\dot{T}_i)$ and preemptively rotate away from fire-heated bores.
+
+On the unseen Branching Mine, \textsc{NeuroMesh} (Full) posts 75.0\%, 73.2\% (tied with \texttt{T-E-AntHocNet}), and 66.7\% (trailing \texttt{T-E-AntHocNet} at 70.7\% and \texttt{AODV+Greedy} at 68.3\% numerically). Recall is statistically indistinguishable from \texttt{T-E-AntHocNet} and \texttt{AODV+Greedy} ($p_{\text{Holm}}\ge 0.258$) and from \texttt{GRU-GINE} and \texttt{Dense-GNN} ($p_{\text{Holm}}\ge 0.107$, except \texttt{Dense-GNN} at $p_{\text{drop}}=0.10$, $0.045$), while thermal deaths fall 5.2--12.5$\times$ (1.0--2.0 vs.\ 10.5--12.5, $p_{\text{Holm}}\le 2.2\times 10^{-5}$). Sixty-second demos plus independent DAgger cured \texttt{Dense-GNN}'s collapse (175/180 nonzero runs, 52.8--70.7\% median recall). % source: results/benchmark_raw.csv, results/benchmark_summary.csv
+
+\subsection{Ablations, Integrator Invariance, and Rollover Sensitivity}
+\label{sec:ablations}
+
+\begin{table}[t]
+\centering
+\caption{Momaia Ablations ($p_{\text{drop}}=0.0$, 30 Seeds) and \texttt{decay\_mode}. Bold = reference row; Recov.: median s (\texttt{recl/elig}).}
+\label{tab:ablations}
+% source: results/benchmark_summary.csv, results/decay_mode_ablation.csv
+\scriptsize
+\setlength{\tabcolsep}{1.9pt}
+\renewcommand{\arraystretch}{0.82}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Variant & Rec.\ (\%) & Cov. & Dth & Recov.\ (s) & $p$ (Rec.) & $p_{\text{Holm}}$ (Rec.) & $p_{\text{Holm}}$ (Dth) \\
+\midrule
+\textbf{\textsc{NeuroMesh} (Full)} & \textbf{66.7} [22.9] & 59.0 & 4.0 & 1.13 (61/63) & --- & --- & --- \\
+\textsc{NeuroMesh} (BC) & 55.1 [24.7] & 51.7 & 0.0 & 0.20 (66/67) & $1.4\!\times\!10^{-4}$ & 0.001 & $6.8\!\times\!10^{-5}$ \\
+\texttt{FixedWeight} & 68.3 [28.1] & 59.0 & 4.0 & 1.33 (70/74) & 0.615 & 0.615 & 0.348 \\
+\texttt{NoRelayReuse} & 66.7 [25.2] & 58.4 & 4.0 & 0.94 (58/60) & 0.273 & 0.547 & 0.240 \\
+\texttt{NoThermalRot.}$^\dagger$ & 66.7 [31.6] & 48.6 & 12.0 & 7.28 (332/387) & 0.028 & 0.084 & $1.6\!\times\!10^{-5}$ \\
+\texttt{NoLateralInhib.} & 0.0 [0.0] & 6.7 & 0.0 & 0.20 (15/15) & $1.7\!\times\!10^{-6}$ & $1.7\!\times\!10^{-5}$ & $3.7\!\times\!10^{-5}$ \\
+\texttt{AODV+Greedy} & 52.3 [31.5] & 45.0 & 13.0 & 0.45 (43/54) & $2.4\!\times\!10^{-4}$ & 0.002 & $1.6\!\times\!10^{-5}$ \\
+\texttt{T-E-AntHocNet} & 50.0 [32.6] & 45.3 & 14.0 & 2.49 (42/54) & $3.8\!\times\!10^{-4}$ & 0.002 & $1.6\!\times\!10^{-5}$ \\
+\midrule
+\texttt{sym.\_max} ($p_{\text{drop}}{=}0$) & 66.7 [22.9] & 59.0 & 4.0 & --- & --- & --- & --- \\
+\texttt{downstream} ($p_{\text{drop}}{=}0$) & 66.7 [33.4] & 58.2 & 3.0 & --- & 0.889$^*$ & --- & --- \\
+\texttt{sym.\_max} ($p_{\text{drop}}{=}.1$) & 65.2 [27.1] & 56.3 & 3.5 & --- & --- & --- & --- \\
+\texttt{downstream} ($p_{\text{drop}}{=}.1$) & 60.4 [26.2] & 53.2 & 2.5 & --- & 0.426$^*$ & --- & --- \\
+\bottomrule
+\end{tabular}}
+\vspace{1pt}
+{\raggedright\tiny $^\dagger$Disables \emph{both} learned \texttt{RETREAT} role and $80\,^\circ\text{C}$ safety reflex. $^*$Unadjusted Wilcoxon $p$ vs.\ \texttt{symmetric\_max} (Gini: 0.38 vs.\ 0.39 at $p_{\text{drop}}{=}0$; 0.36 vs.\ 0.36 at $0.1$).\par}
+\end{table}
+
+Table~\ref{tab:ablations} evaluates Momaia ablations ($p_{\text{drop}}=0.0$). \texttt{UniformFaultRecoveryTracker} avoids vestibule confounding across all 11 variants by excluding \texttt{RETREAT} pre-faults, anchoring to each robot's last non-\texttt{RETREAT} goal (or $(x,y)$), and requiring a surviving non-\texttt{RETREAT} mobile robot within $6.0\,\text{m}$ after $t_{\text{fault}}$. % source: neuromesh/eval/run_benchmarks.py:226-297
+\texttt{NoThermalRot.}\ disables \emph{both} the learned \texttt{RETREAT} role and the $80\,^\circ\text{C}$ safety reflex: at $p_{\text{drop}}=0.0$, median recall matches Full (66.7\%, $p_{\text{Holm}}=0.084$; dropping to 55.6\% and 50.0\% at $p_{\text{drop}}=0.10/0.25$, $p_{\text{Holm}}\le 0.028$), while deaths triple to 12.0 ($p_{\text{Holm}}=1.6\times 10^{-5}$) and reclamation slows to 7.28\,s (332/387). Removing 1-hop lateral inhibition collapses recall to 0.0\% (9/180 nonzero runs). Conversely, \texttt{FixedWeight} ($p_{\text{Holm}}\ge 0.342$ across all maps/loss), \texttt{NoRelayReuse} ($p_{\text{Holm}}\ge 0.0999$, $0.547$ at Momaia $0.0$), and \texttt{downstream\_to} decay ($p=0.889$ at $0.0$; $0.426$ at $0.10$) are null on single-mission recall at $N=16$. % source: results/benchmark_summary.csv, results/benchmark_raw.csv, results/decay_mode_ablation.csv
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[t]{0.485\textwidth}
+  \centering
+  \includegraphics[width=0.80\linewidth]{figures/fig4_integrator_and_rollover.pdf}
+  \caption{Diagnostics: (a) exact exponential ($\le 1.07\times 10^{-14}$ max error) vs.\ Euler (up to $0.1608$), including synthetic stiff $\lambda=1.2\,\text{s}^{-1}$; (b) rollover RF sensitivity on Momaia ($p_{\text{drop}}=0.10$, 30 seeds, medians and bootstrapped 95\% CIs).}
+  \label{fig:integrator_rollover}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\textwidth}
+  \centering
+  \includegraphics[width=0.80\linewidth]{figures/fig5_efficiency_wire.pdf}
+  \caption{Efficiency: (a) Layer~1/2/total rates vs.\ 0.375 bound (3/4 L1 fb, dense MAC caveat); (b) framed wire bytes/neighbor vs.\ $\bar{S}_{\text{tot}}$ ($\bar{S}=0.125$ crossover, 1\,B/spike sparse, 195\,B 2-layer \texttt{GRU-GINE} FP16).}
+  \label{fig:efficiency}
+\end{minipage}
+\end{figure*}
+
+In Fig.~\ref{fig:integrator_rollover}(a), the diagnostic sweeps $\eta_w=0.45$, $\dot{\Phi}=2.0$, and unclipped bounds $[0,10]$ so \texttt{nominal\_cool} reaches $w_{\text{true}}(10)=3.959 > w_{\max}=3.0$, isolating pure ODE error free of saturation clamping. All 15/15 rows of \texttt{integrator\_invariance.csv} satisfy $\text{max}\ge\text{final}$ error: worst exact error is $1.07\times 10^{-14}$ (\texttt{nominal\_cool}, $\Delta t=0.1\,\text{s}$, final $1.02\times 10^{-14}$) vs.\ Euler $0.1608$ ($\Delta t=1.0\,\text{s}$, final $0.1118$). The \texttt{synthetic\_stiff\_1p2} test ($\lambda=1.2\,\text{s}^{-1}$, $4.8\text{--}7.2\times$ stiffer than Eq.~\eqref{eq:lambda_eff} at $90\,^\circ\text{C}$, which gives $0.168\text{--}0.248\,\text{s}^{-1}$) stays $\le 3.33\times 10^{-16}$ exact vs.\ Euler $0.1253$. % source: scripts/run_v05_diagnostics.py:66-91, results/integrator_invariance.csv:2-16
+In Fig.~\ref{fig:integrator_rollover}(b), rollover drop penalties ($+0\text{--}30\%$) and range scales ($0.5\text{--}1.0\times$) yield flat recall on Momaia ($p_{\text{drop}}=0.10$: 63.1--65.2\% vs.\ 59.8--64.6\% \texttt{NoRelayReuse}, $p_{\text{Holm}}=1.00$), because only 0.90--1.37 rollovers occur per episode at $N=16$. % source: results/rollover_sensitivity.csv:2-19
+
+\subsection{Efficiency, Wire Payloads, and Symmetric Inference Latency}
+
+Setting $E_{\text{AC}}/E_{\text{MAC}} = 2/3$ (0.667) as a \emph{conservative illustrative assumption} across $K_{\text{sub}}=4$ gives:
+\begin{equation}
+\label{eq:breakeven}
+\bar{S}_{\text{break-even}} = \frac{1}{K_{\text{sub}}\,(E_{\text{AC}}/E_{\text{MAC}})} = \frac{1}{4 \times (2/3)} = 0.375.
+\end{equation}
+At Horowitz's 45\,nm ratio $\approx 0.20$~\cite{horowitz2014energy}, $1/(4\times 0.20)=1.25>1$, so ACs alone never reach break-even before dense MACs dominate. Measured rates average $\bar{S}_1 = 0.149$, $\bar{S}_2 = 0.165$, $\bar{S}_{\text{tot}} = 0.157$ (Fig.~\ref{fig:efficiency}(a)). Counting 3/4 active Layer~1 feedback substeps ($\mathbf{s}^{(2)}[-1]=\mathbf{0}$), assumed degree $d=4.0$ yields \textbf{279.7 ACs/node/step} (126.7 L1 + 153.0 L2) plus \textbf{84,864 FP32 MACs} (\texttt{encoder} 4,864, \texttt{role\_head} 2,176, dense \texttt{GINE} 77,824). At seed-\texttt{9001} observed mean directed degree $d=5.66$ (5.64 Momaia, 5.69 Mine), this rises to \textbf{396.1 ACs} and \textbf{89,976 FP32 MACs}. % source: results/efficiency_benchmark.json:10-50
+
+\begin{table}[t]
+\centering
+\caption{Symmetric 3-Model Median Latency (ms, 1,000 Iters; GPU = RTX~5060~Ti) and Framed Wire Bytes/Neighbor.}
+\label{tab:efficiency}
+% source: results/efficiency_benchmark.json
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\renewcommand{\arraystretch}{0.81}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Runtime / Model & $N{=}1$ & $N{=}8$ & $N{=}16$ & $N{=}20$ & $N{=}40$ \\
+\midrule
+CPU-1T ONNX \textsc{NeuroMesh} & 0.045 & 0.061 & 0.083 & 0.095 & 0.166 \\
+CPU-1T ONNX \texttt{Dense-GNN} & 0.013 & 0.018 & 0.025 & 0.028 & 0.048 \\
+CPU-1T ONNX \texttt{GRU-GINE} & 0.018 & 0.029 & 0.036 & 0.040 & 0.060 \\
+CPU-1T PyTorch \textsc{NeuroMesh} & 0.438 & 0.519 & 0.561 & 0.579 & 0.697 \\
+CPU-1T PyTorch \texttt{Dense-GNN} & 0.083 & 0.097 & 0.107 & 0.113 & 0.141 \\
+CPU-1T PyTorch \texttt{GRU-GINE} & 0.108 & 0.127 & 0.138 & 0.142 & 0.173 \\
+CUDA GPU \textsc{NeuroMesh} & 1.342 & 1.403 & 1.407 & 1.476 & 1.470 \\
+CUDA GPU \texttt{Dense-GNN} & 0.265 & 0.275 & 0.277 & 0.294 & 0.297 \\
+CUDA GPU \texttt{GRU-GINE} & 0.315 & 0.328 & 0.327 & 0.350 & 0.350 \\
+\bottomrule
+\end{tabular}}
+\vspace{1pt}
+{\raggedright\tiny \textbf{Params:} SNN 24,742 (+2,305 unused); Dense 24,742; GRU 24,542. \textbf{Wire/Nbr:} Bit-packed L1+L2 = \textbf{83\,B} (19\,B frame + 64\,B); 2L GRU ($h{=}44$) FP16 = 195\,B, INT8 = 107\,B (1L \texttt{h\_prev} FP16 = 107\,B); INT8 1-step = 147\,B; FP16 1-step = 275\,B; Sparse ($\bar{S}{=}0.157$, 1\,B/spike) = 99.5\,B.\par}
+\end{table}
+
+With 19\,B framing (6\,B hdr, 1\,B ID, 12\,B FP16 \texttt{edge\_attr}), bit-packing 4 substeps ($2\times 64\times 4/8=64\,\text{B}$) totals \textbf{83\,B}/nbr/step. Because \texttt{GRU-GINE} executes two sequential layers (\texttt{h\_prev}, \texttt{g})~\cite{chen2025graphgru}, 2-layer messaging needs \textbf{195\,B} FP16 ($19+2\times 44\times 2$) or \textbf{107\,B} INT8 ($19+2\times 44$); 107\,B FP16 covers \texttt{h\_prev} only. Spikes also beat INT8 1-step (147\,B), FP16 1-step (275\,B), and naive sparse at $\bar{S}_{\text{tot}}=0.157$ (99.5\,B; crossover $0.125$, Fig.~\ref{fig:efficiency}(b)), which assumes 1\,B/spike per-(layer, substep) indexing (9-bit flat indexing needs 2\,B/event or count headers). ONNX parity errors are $1.91\times 10^{-6}$ (SNN), $4.01\times 10^{-5}$ (\texttt{Dense-GNN}), and $1.43\times 10^{-6}$ (\texttt{GRU-GINE}). At $N=16$, ONNX \textsc{NeuroMesh} (0.083\,ms, $6.8\times$ faster than CPU PyTorch) lags \texttt{GRU-GINE} (0.036\,ms) and \texttt{Dense-GNN} (0.025\,ms) by 2.3--3.4$\times$; CUDA PyTorch is 2.4--2.8$\times$ slower across $N=8\text{--}20$ (3.2$\times$ at $N=1$ \texttt{Dense-GNN}). % source: neuromesh/baselines/gru_gnn.py:82-84, results/efficiency_benchmark.json:51-761
+
+\subsection{3-Robot Khepera~IV Physical Proof of Concept (\texttt{DATA\_PENDING})}
+\label{sec:khepera}
+
+We specify a 3-robot Khepera~IV arena ($5\,\text{m}\times 5\,\text{m}$, portal $(0.5, 2.5)\,\text{m}$, max $0.35\,\text{m/s}$, virtual RF $R_{\text{comm}}=1.2\,\text{m}$; simulated thermal ODE $P_{\text{drive}}=1.2^\ddagger$). % source: configs/lab_khepera_3robot.yaml:2-45
+\texttt{lab\_khepera\_3robot.yaml} declares seven topics (\texttt{odom}, \texttt{battery\_state}, \texttt{turned\_over}, \texttt{cliff\_alert}, \texttt{target/detection}, \texttt{goal\_pose}, \texttt{cmd\_vel}; $2.0\,\text{s}$ timeout), while the Python adapter currently binds \texttt{odom}, \texttt{battery\_state}, and un-namespaced \texttt{/khepera4/turned\_over} (mapped to \texttt{khepera\_1} pending remapping); the remaining topics, publishing, and $2.0\,\text{s}$ watchdog await live arena integration (Table~\ref{tab:khepera}). % source: neuromesh/adapters/ros2_khepera_adapter.py:239-265,298-302
+
+\begin{table}[t]
+\centering
+\caption{3-Robot Khepera~IV PoC Matrix (\texttt{DATA\_PENDING}).}
+\label{tab:khepera}
+% source: configs/lab_khepera_3robot.yaml (protocol contract only; no hardware logs exist yet)
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\renewcommand{\arraystretch}{0.82}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Scenario (5 trials each) & 2-Hop Exfil.\ & Lease Prune (s) & Relay Fwd.\ \\
+\midrule
+Nominal 2-hop chain & \todo{DATA} & \todo{DATA} & \todo{DATA} \\
+Induced link disconnect & \todo{DATA} & \todo{DATA} & \todo{DATA} \\
+\texttt{turned\_over} static relay & \todo{DATA} & \todo{DATA} & \todo{DATA} \\
+\bottomrule
+\end{tabular}}
+\vspace{1pt}
+{\raggedright\tiny $^\ddagger$\texttt{lab\_khepera\_3robot.yaml:45} sets \texttt{p\_drive: 1.2} for the simulated lab ODE (vs.\ 0.5 in tunnel/mine YAMLs). \todo{DATA REQUIRED: live 3-robot Khepera~IV arena trials via \texttt{ros2\_khepera\_adapter.py}.}\par}
+\end{table}
+
+\section{Limitations and Threats to Validity}
+\label{sec:limitations}
+
+\begin{itemize}
+    \item \textbf{Simplified RF, Thermal, and Battery Proxies:} Disk + i.i.d.\ Bernoulli RF omits waveguide, diffraction, fading, and detuning (Fig.~\ref{fig:integrator_rollover}(b)); $\kappa_{\text{wall}}=0.2$ omits buoyant smoke; battery omits voltage sag.
+    \item \textbf{Deferred Baselines:} Auctions (\texttt{CBBA}~\cite{choi2009cbba}) and MARL (\texttt{MAPPO}/\texttt{QMIX}) are deferred while scoping to 4-way role arbitration (\texttt{task\_head} unused).
+    \item \textbf{PPO Shortcuts and Reward Proxy:} PPO used $H=120.0\,\text{s}$, detached replay, mean log-prob, and an unintended \texttt{RUBBLE\_ROLLOVER} reward in $R^{\text{roll}}_n$ plus total distance $\ell_n$ and all unexfiltrated casualties (+9.1--25.0\,pp; deaths 0.0 vs.\ 1.0--4.0).
+    \item \textbf{Energy, Latency, and Synchronous GINE:} Memory traffic~\cite{horowitz2014energy,lemaire2022analytical,dampfhoffer2023snn,yan2026energy}, 84.9k--90.0k dense MACs, and 2.3--3.4$\times$ ONNX overhead dominate edge cost. GINE aggregates live 1-hop tensors synchronously ($K_{\text{sub}}=4$) without per-substep neural drops.
+    \item \textbf{Scale and References:} Low rollover rates (0.90--1.37/ep) leave \texttt{NoRelayReuse}/\texttt{FixedWeight} null; Khepera~IV stays \texttt{DATA\_PENDING}. Eight non-DOI refs (\texttt{li2024spikegcl}, CNAIR~\cite{cnair2026momaia}, six URL-only) await archival checks.
+\end{itemize}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+\textsc{NeuroMesh} couples a CT-LIF spiking graph cell, watchdog leases, exact thermal-/SoC-gated link plasticity, and static-relay reuse under a three-mode fault taxonomy. Under matched $80\,^\circ\text{C}\to 65\,^\circ\text{C}$ hysteresis, \texttt{ttl=16}, 60\,s demos, independent DAgger, and true-120.0\,s PPO (2 accepted updates), \textsc{NeuroMesh} (Full) hits 66.7\%/65.2\%/56.3\% on Momaia, beating \texttt{T-E-AntHocNet} and \texttt{Dense-GNN} at all loss rates ($p_{\text{Holm}}\le 0.046$) and \texttt{GRU-GINE} at $0.00/0.25$ ($\le 0.046$). On the unseen mine (75.0\%/73.2\%/66.7\%), recall ties \texttt{T-E-AntHocNet}, \texttt{AODV+Greedy}, and \texttt{GRU-GINE} ($\ge 0.258$) with 5.2--12.5$\times$ fewer deaths (1.0--2.0 vs.\ 10.5--12.5, $\le 2.2\times 10^{-5}$). Bit-packed spikes (83\,B) beat 2L FP16 \texttt{GRU-GINE} (195\,B), yet \texttt{FixedWeight}/\texttt{NoRelayReuse}/\texttt{decay\_mode} stay null at $N=16$, and dense MACs plus $K_{\text{sub}}=4$ latency offset spike savings. Next: Khepera~IV, PPO+BPTT, async drops, quantized GINE.
+
+\def\BIBdecl{\footnotesize\setlength{\itemsep}{-0.5pt}\setlength{\parskip}{0pt}}
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

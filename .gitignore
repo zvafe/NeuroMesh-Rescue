@@ -12,3 +12,4 @@ build/
 # Generated artifacts (keep small configs, ignore bulky temp outputs)
 results/
 *.log
+.tools/

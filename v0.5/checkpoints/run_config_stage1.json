@@ -1,0 +1,30 @@
+{
+  "map": "configs/momaia_tunnel.yaml",
+  "config": "configs/train_default.yaml",
+  "tag": null,
+  "seed": 42,
+  "device": "cpu",
+  "train_seeds": [
+    1000,
+    1029
+  ],
+  "num_base_episodes": 30,
+  "num_total_episodes": 36,
+  "bc_epochs": 25,
+  "dagger_rounds": 2,
+  "dagger_epochs_per_round": 6,
+  "total_epochs_each_model": 37,
+  "target_spike_rate": 0.15,
+  "train_drop_prob": 0.05,
+  "lambda_homeo": 4.0,
+  "snn_role_params": 24742,
+  "dense_params": 24742,
+  "gru_params": 24542,
+  "final_snn_acc": 0.8978621231010758,
+  "final_snn_fr_l1": 0.12648434778330503,
+  "final_snn_fr_l2": 0.1674184670878781,
+  "final_snn_fr_total": 0.14695140981563815,
+  "final_dense_acc": 0.9494389804682088,
+  "final_gru_acc": 0.9167936463960844,
+  "wall_time_s": 277.9067961720002
+}

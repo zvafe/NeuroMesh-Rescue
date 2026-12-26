@@ -1,0 +1,81 @@
+name: lab_khepera_3robot
+description: "5m x 5m physical Khepera IV lab arena with virtual RF range gate R_comm=1.2m"
+
+map:
+  width_m: 5.0
+  height_m: 5.0
+  resolution_m: 0.25
+  portal_xy: [0.5, 2.5]
+  spawn_box:
+    x_min: 0.4
+    x_max: 1.2
+    y_min: 1.5
+    y_max: 3.5
+  walls:
+    - [0.0, 0.0, 5.0, 0.25]
+    - [0.0, 4.75, 5.0, 5.0]
+    - [4.75, 0.25, 5.0, 4.75]
+
+comm:
+  r_comm_m: 1.2
+  require_los: true
+  tau_hb_s: 1.5
+  theta_dead: 0.25
+
+sensor:
+  fov_range_m: 1.5
+  fov_deg: 110.0
+  num_rays: 15
+  casualty_detect_dwell_s: 0.8
+
+robot:
+  default_count: 3
+  names: [khepera_1, khepera_2, khepera_3]
+  max_speed_mps: 0.35
+  radius_m: 0.07
+  battery_drain_per_s: 0.0005
+  battery_drain_per_m: 0.0008
+  path_inflate_m: 0.25
+  waypoint_reach_m: 0.18
+
+hazards:
+  ambient_temp_c: 24.0
+  core_temp_max_c: 110.0
+  tau_heat_s: 12.0
+  p_drive: 1.2
+  temp_safe_c: 65.0
+  temp_distress_c: 80.0
+  temp_lethal_c: 95.0
+  num_fires_range: [1, 1]
+  fire_x_range: [3.2, 4.2]
+  fire_primary_y_range: [1.0, 2.0]
+  fire_secondary_y_range: [3.0, 4.0]
+  fire_secondary_prob: 0.0
+  fire_sigma_x_range: [0.8, 1.2]
+  fire_sigma_y_range: [0.8, 1.2]
+  fire_growth_rate_per_s: 0.0
+  num_rubble_zones_range: [0, 0]
+  spalling_ambient_rate_per_s: 0.0
+  spalling_thermal_coeff: 0.0
+  num_casualties_range: [2, 3]
+  casualty_x_range: [2.0, 4.4]
+
+ros2:
+  topics:
+    odom: "/{robot}/odom"
+    battery: "/{robot}/battery_state"
+    turned_over: "/khepera4/turned_over"
+    cliff_alert: "/cliff_alert"
+    target_detection: "/target/detection"
+    goal_pose: "/{robot}/goal_pose"
+    cmd_vel: "/{robot}/cmd_vel"
+  heartbeat_timeout_s: 2.0
+
+mission:
+  horizon_s: 120.0
+  dt_s: 0.1
+
+seeds:
+  train: [1000, 1299]
+  val: [2000, 2009]
+  test: [9001, 9030]
