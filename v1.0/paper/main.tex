@@ -252,19 +252,19 @@ BC-Only (No PPO) & 42.9 & 47.8 & 1.0 & 0.25 \\
 }
 \end{table}
 
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.65\textwidth]{../figures/fig6_efficiency_and_c_hil.pdf}
+\caption{(a) Framed per-neighbor packet size versus mean firing rate, showing the 83-byte bit-packed SNN frame crossing below naive sparse indexing above FR $= 0.125$. (b) Single-node inference latency on one CPU thread comparing the compiled pure-C99 Khepera runtime against ONNX Runtime and PyTorch.}
+\label{fig:eff_hil}
+\end{figure*}
+
 In the team-size sweep (10 procedural seeds), \texttt{NeuroMesh~v1.0} outperforms or matches every tested baseline at all sizes. It achieves $48.7\%$ recall with $0.0$ deaths at $N = 3$, while \texttt{AODV+Greedy} reaches $43.7\%$ by losing all $3$ robots. Recall grows to $66.7\%$ at $N = 8$ and $73.2\%$ at $N = 16$ ($61.6\%$ coverage, $5.0$ deaths vs. $12.0$ for \texttt{AODV+Greedy}).
 
 Table~\ref{tab:ablations} confirms every component improves recall on procedural maps. Removing Multi-Shape PPO (\texttt{BC-Only}) drops recall sharply from $75.0\%$ to $42.9\%$ ($p_{\text{Holm}} = 0.011$). Disabling lateral inhibition drops recall by $17.9$ percentage points ($57.1\%$) and coverage to $49.0\%$. Disabling thermal rotation raises deaths from $5.0$ to $13.0$, cuts coverage to $47.8\%$, and slows fault recovery to $3.74\,\text{s}$. Disabling relay reuse lowers recall to $72.7\%$ ($6.0$ deaths), and fixing link weights lowers recall to $71.4\%$ ($6.0$ deaths).
 
 \subsection{Wire Efficiency, Pure-C99 Latency, and UDP HIL Verification}
 Across benchmark rollouts, the spiking cell maintains a mean firing rate of $0.157$ (Layer~1: $0.149$, Layer~2: $0.165$). This sits well below the conservative $0.375$ arithmetic break-even point. Fig.~\ref{fig:eff_hil}(a) compares framed neighbor packet sizes across firing rates. Bit-packing both layers into 83 bytes saves $43.5\%$ bandwidth relative to 1-step int8 frames ($147\,\text{B}$). It also saves $57.4\%$ relative to 2-layer fp16 GRU-GINE frames ($195\,\text{B}$) and $69.8\%$ relative to dense fp16 frames ($275\,\text{B}$).
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.70\textwidth]{../figures/fig6_efficiency_and_c_hil.pdf}
-\caption{(a) Framed per-neighbor packet size versus mean firing rate, showing the 83-byte bit-packed SNN frame crossing below naive sparse indexing above FR $= 0.125$. (b) Single-node inference latency on one CPU thread comparing the compiled pure-C99 Khepera runtime against ONNX Runtime and PyTorch.}
-\label{fig:eff_hil}
-\end{figure*}
 
 Fig.~\ref{fig:eff_hil}(b) compares single-node inference latency on one CPU thread. The pure-C99 runtime executes a 4-substep SNN forward pass in $0.043\,\text{ms}$ median ($0.054\,\text{ms}$ p95). It matches ONNX Runtime ($0.045\,\text{ms}$) and runs $10.2\times$ faster than PyTorch CPU ($0.438\,\text{ms}$). Across 50 randomized neighbor graphs, pure-C99 logits match PyTorch within $10^{-5}$ max absolute error, and all 20 CRC16 round-trip codec checks pass bit-for-bit.
 
@@ -295,7 +295,7 @@ Finally, Fig.~\ref{fig:brain_xray} inspects live Layer-2 spiking activity inside
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=0.84\columnwidth]{../figures/fig7_snn_brain_xray.pdf}
+\includegraphics[width=0.78\columnwidth]{../figures/fig7_snn_brain_xray.pdf}
 \caption{Live internal SNN telemetry for robot \texttt{R01} on a procedural cavern map. (a) Layer-2 binary spike raster across 64 channels and 4 substeps per step. (b) Four intermittent membrane potentials $u_2(t)$ dynamically crossing the firing threshold $\theta = 1.0$.}
 \label{fig:brain_xray}
 \end{figure}
